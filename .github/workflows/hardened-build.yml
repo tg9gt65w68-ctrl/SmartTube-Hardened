@@ -1,10 +1,10 @@
 name: SmartTube Hardened Build
 
-on:
+'on':
   workflow_dispatch:
     inputs:
       harden_manifest:
-        description: "Apply initial security patches"
+        description: Apply initial security patches
         type: boolean
         default: false
 
@@ -15,7 +15,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-
     steps:
       - name: Checkout source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -38,43 +37,25 @@ jobs:
             "build-tools;30.0.3" \
             "ndk;21.0.6113669"
 
-
       - name: Apply initial hardening
         if: inputs.harden_manifest
         run: |
           python3 - <<'PY'
           from pathlib import Path
-
-          p = Path("smarttubetv/src/main/AndroidManifest.xml")
+          p = Path('smarttubetv/src/main/AndroidManifest.xml')
           s = p.read_text()
-
           replacements = {
-              'android:allowBackup="true"':
-                  'android:allowBackup="false"',
-              'android:usesCleartextTraffic="true"':
-                  'android:usesCleartextTraffic="false"',
-              'tools:replace="android:theme,android:allowBackup"':
-                  'tools:replace="android:theme,android:allowBackup,android:usesCleartextTraffic"'
+              'android:allowBackup="true"': 'android:allowBackup="false"',
+              'android:usesCleartextTraffic="true"': 'android:usesCleartextTraffic="false"',
+              'tools:replace="android:theme,android:allowBackup"': 'tools:replace="android:theme,android:allowBackup,android:usesCleartextTraffic"',
           }
-
           for old, new in replacements.items():
-              assert old in s, f"Missing expected setting: {old}"
+              assert old in s, f'Missing expected setting: {old}'
               s = s.replace(old, new, 1)
-
           marker = '<uses-permission android:name="android.permission.INTERNET" />'
-
-          assert marker in s
-
-          for permission in [
-              "REQUEST_INSTALL_PACKAGES",
-              "REQUEST_DELETE_PACKAGES"
-          ]:
-              s = s.replace(
-                  marker,
-                  marker + '\n    <uses-permission android:name="android.permission.'
-                  + permission + '" tools:node="remove" />'
-              )
-
+          assert marker in s, 'Missing INTERNET permission marker'
+          for permission in ['REQUEST_INSTALL_PACKAGES', 'REQUEST_DELETE_PACKAGES']:
+              s = s.replace(marker, marker + '\n    <uses-permission android:name="android.permission.' + permission + '" tools:node="remove" />', 1)
           p.write_text(s)
           PY
 
@@ -89,29 +70,82 @@ jobs:
         run: |
           test ! -f keystore.properties
           chmod +x gradlew
-          ./gradlew \
-            :smarttubetv:assembleStfdroidRelease \
-            --no-daemon --stacktrace
+          ./gradlew :smarttubetv:assembleStfdroidRelease --no-daemon --stacktrace
 
       - name: Inspect APKs
         run: |
-          find smarttubetv/build/outputs/apk \
-            -name '*.apk' -exec cp {} review/ \;
-
+          find smarttubetv/build/outputs/apk -name '*.apk' -exec cp {} review/ \;
           cd review
           sha256sum *.apk > SHA256SUMS.txt
-
           for apk in *.apk; do
-            "$ANDROID_HOME/build-tools/30.0.3/aapt" \
-              dump permissions "$apk" \
-              > "$apk.permissions.txt"
-
+            "$ANDROID_HOME/build-tools/30.0.3/aapt" dump permissions "$apk" > "$apk.permissions.txt"
             unzip -l "$apk" > "$apk.contents.txt"
-
-            "$ANDROID_HOME/build-tools/30.0.3/aapt" \
-              dump xmltree "$apk" AndroidManifest.xml \
-              > "$apk.manifest.txt"
+            "$ANDROID_HOME/build-tools/30.0.3/aapt" dump xmltree "$apk" AndroidManifest.xml > "$apk.manifest.txt"
           done
+
+      - name: Automated security audit
+        id: audit
+        env:
+          HARDEN_MANIFEST: ${{ inputs.harden_manifest }}
+        run: |
+          python3 - <<'PY'
+          import os, re, hashlib, zipfile, subprocess
+          from pathlib import Path
+          root = Path('review')
+          hardened = os.environ['HARDEN_MANIFEST'].lower() == 'true'
+          tools = Path(os.environ['ANDROID_HOME']) / 'build-tools/30.0.3'
+          lines = ['SMARTTUBE SECURITY REPORT', f'Hardening enabled: {hardened}']
+          for name in ['source-commit.txt', 'submodules.txt', 'security.patch', 'SHA256SUMS.txt']:
+              lines += ['', name, (root / name).read_text() or 'No changes']
+          ok = True
+          apks = sorted(root.glob('*.apk'))
+          assert apks, 'No APK files found'
+          for apk in apks:
+              lines += ['', f'APK: {apk.name}', f'Size: {apk.stat().st_size} bytes']
+              permissions = Path(str(apk) + '.permissions.txt').read_text()
+              manifest = Path(str(apk) + '.manifest.txt').read_text()
+              lines += ['PERMISSIONS', permissions, 'MANIFEST CONFIGURATION']
+              for flag in ['allowBackup', 'usesCleartextTraffic', 'debuggable', 'networkSecurityConfig']:
+                  matches = [line.strip() for line in manifest.splitlines() if f'android:{flag}(' in line]
+                  lines.append(flag + ': ' + ('; '.join(matches) or 'Not explicit'))
+                  if hardened and flag in ['allowBackup', 'usesCleartextTraffic']:
+                      passed = len(matches) == 1 and bool(re.search(r'=\(type 0x12\)0x0+\s*$', matches[0]))
+                      ok = ok and passed
+                      lines.append('Policy: ' + ('PASS' if passed else 'REVIEW REQUIRED'))
+              for permission in ['REQUEST_INSTALL_PACKAGES', 'REQUEST_DELETE_PACKAGES']:
+                  present = ('android.permission.' + permission) in permissions
+                  lines.append(permission + ': ' + ('PRESENT' if present else 'ABSENT'))
+                  if hardened and present:
+                      ok = False
+              lines.append('NATIVE LIBRARIES')
+              with zipfile.ZipFile(apk) as z:
+                  libs = [i for i in z.infolist() if i.filename.lower().endswith('.so')]
+                  hits = []
+                  for item in libs:
+                      with z.open(item) as f:
+                          digest = hashlib.file_digest(f, 'sha256').hexdigest()
+                      lines.append(f'{digest}  {item.filename}')
+                      if Path(item.filename).name.lower() in {'libneunative.so', 'libalphasdk.so'}:
+                          hits.append(item.filename)
+                  lines.append('Historical malware filename matches: ' + (', '.join(hits) or 'None found'))
+                  if hits:
+                      ok = False
+              result = subprocess.run([str(tools / 'apksigner'), 'verify', '--verbose', '--print-certs', str(apk)], capture_output=True, text=True)
+              lines += ['SIGNATURE INSPECTION', f'Exit code: {result.returncode}', result.stdout, result.stderr]
+              if result.returncode == 0:
+                  lines.append('Unexpected valid signature on review build')
+                  ok = False
+              else:
+                  lines.append('No valid signature verified; this does not prove the APK is unsigned.')
+          lines += ['', 'FINAL ASSESSMENT', 'Selected policy checks: ' + ('PASS' if ok else 'REVIEW REQUIRED'), 'Limited static inspection only; not proof of malware-free software.']
+          report = '\n'.join(lines) + '\n'
+          (root / 'SECURITY-REPORT.txt').write_text(report)
+          print(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('## SmartTube Security Audit\n\n```text\n' + report + '```\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('policy_ok=' + str(ok).lower() + '\n')
+          PY
 
       - name: Upload build for review
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
@@ -121,222 +155,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-                - name: Automated security audit
-        id: audit
-        env:
-          HARDEN_MANIFEST: ${{ inputs.harden_manifest }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import hashlib
-          import zipfile
-          import subprocess
-          from pathlib import Path
-
-          root = Path("review")
-          hardened = os.environ.get(
-              "HARDEN_MANIFEST", ""
-          ).lower() == "true"
-
-          tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/30.0.3"
-
-          lines = [
-              "SMARTTUBE SECURITY REPORT",
-              "=========================",
-              f"Hardening enabled: {hardened}",
-              f"Source commit: {(root / 'source-commit.txt').read_text().strip()}",
-              "",
-              "SUBMODULES",
-              (root / "submodules.txt").read_text(),
-              "SOURCE PATCH",
-              (root / "security.patch").read_text() or "No changes",
-          ]
-
-          known_names = {
-              "libneunative.so",
-              "libalphasdk.so"
-          }
-
-          policy_ok = True
-
-          apks = sorted(root.glob("*.apk"))
-          assert apks, "No APK files found"
-
-          for apk in apks:
-              lines.extend([
-                  "",
-                  "=" * 60,
-                  f"APK: {apk.name}",
-                  f"Size: {apk.stat().st_size} bytes",
-              ])
-
-              with apk.open("rb") as f:
-                  digest = hashlib.file_digest(f, "sha256").hexdigest()
-
-              lines.append(f"SHA256: {digest}")
-
-              permissions = Path(
-                  str(apk) + ".permissions.txt"
-              ).read_text()
-
-              manifest = Path(
-                  str(apk) + ".manifest.txt"
-              ).read_text()
-
-              lines.extend(["", "PERMISSIONS", permissions])
-
-              lines.append("MANIFEST CONFIGURATION")
-
-              for flag in [
-                  "allowBackup",
-                  "usesCleartextTraffic",
-                  "debuggable",
-                  "networkSecurityConfig"
-              ]:
-                  matches = [
-                      line.strip()
-                      for line in manifest.splitlines()
-                      if f"android:{flag}(" in line
-                  ]
-                  lines.append(
-                      f"{flag}: " +
-                      ("; ".join(matches) if matches else "Not explicit")
-                  )
-
-                  if hardened and flag in [
-                      "allowBackup",
-                      "usesCleartextTraffic"
-                  ]:
-                      explicit_false = (
-                          len(matches) == 1 and
-                          re.search(
-                              r"=\(type 0x12\)0x0+\s*$",
-                              matches[0]
-                          ) is not None
-                      )
-                      lines.append(
-                          f"Policy check: {'PASS' if explicit_false else 'REVIEW REQUIRED'}"
-                      )
-                      policy_ok &= explicit_false
-
-              for permission in [
-                  "REQUEST_INSTALL_PACKAGES",
-                  "REQUEST_DELETE_PACKAGES"
-              ]:
-                  present = (
-                      "android.permission." + permission
-                  ) in permissions
-
-                  lines.append(
-                      f"{permission}: {'PRESENT' if present else 'ABSENT'}"
-                  )
-
-                  if hardened and present:
-                      policy_ok = False
-
-              lines.extend(["", "NATIVE LIBRARIES"])
-
-              with zipfile.ZipFile(apk) as z:
-                  libraries = [
-                      item for item in z.infolist()
-                      if item.filename.lower().endswith(".so")
-                  ]
-
-                  lines.append(
-                      f"Native library count: {len(libraries)}"
-                  )
-
-                  hits = []
-
-                  for item in libraries:
-                      with z.open(item) as f:
-                          digest = hashlib.file_digest(
-                              f, "sha256"
-                          ).hexdigest()
-
-                      lines.append(
-                          f"{digest}  {item.filename}"
-                      )
-
-                      if Path(item.filename).name.lower() in known_names:
-                          hits.append(item.filename)
-
-                  lines.append(
-                      "Historical malware filename matches: " +
-                      (", ".join(hits) if hits else "None found")
-                  )
-
-                  if hits:
-                      policy_ok = False
-
-              lines.extend(["", "SIGNATURE INSPECTION"])
-
-              result = subprocess.run(
-                  [
-                      str(tools / "apksigner"),
-                      "verify",
-                      "--verbose",
-                      "--print-certs",
-                      str(apk)
-                  ],
-                  capture_output=True,
-                  text=True
-              )
-
-              lines.append(f"Verification exit code: {result.returncode}")
-              lines.append(result.stdout)
-              lines.append(result.stderr)
-
-              if result.returncode == 0:
-                  lines.append("Valid signature detected: unexpected for review build")
-                  policy_ok = False
-              else:
-                  lines.append(
-                      "No valid signature verified. "
-                      "Expected for unsigned builds."
-                  )
-
-          lines.extend([
-              "",
-              "FINAL ASSESSMENT",
-              "Selected policy checks: " +
-              ("PASS" if policy_ok else "REVIEW REQUIRED"),
-              "This is a limited static inspection.",
-              "Passing does not establish that the APK is malware-free.",
-              "Runtime and dependency audits remain necessary."
-          ])
-
-          report = "\n".join(lines) + "\n"
-
-          (root / "SECURITY-REPORT.txt").write_text(report)
-
-          print(report)
-
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write("## SmartTube Security Audit\n")
-              f.write("```text\n")
-              f.write(report)
-              f.write("```\n")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(
-                  "policy_ok=" +
-                  str(policy_ok).lower() + "\n"
-              )
-          PY
-
       - name: Upload compact security report
+        if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: SmartTube-Security-Report
           path: review/SECURITY-REPORT.txt
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Enforce security review policy
         if: steps.audit.outputs.policy_ok != 'true'
         run: |
-          echo "Security checks require further investigation."
+          echo 'Security checks require further investigation.'
           exit 1
-
