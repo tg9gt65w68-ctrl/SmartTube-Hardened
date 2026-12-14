@@ -31,10 +31,13 @@ jobs:
 
       - name: Install Android SDK components
         run: |
-          sdkmanager --install \
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER"
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
             "platforms;android-34" \
             "build-tools;30.0.3" \
             "ndk;21.0.6113669"
+
 
       - name: Apply initial hardening
         if: inputs.harden_manifest
