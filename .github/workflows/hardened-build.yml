@@ -120,3 +120,223 @@ jobs:
           path: review/
           if-no-files-found: error
           retention-days: 7
+
+                - name: Automated security audit
+        id: audit
+        env:
+          HARDEN_MANIFEST: ${{ inputs.harden_manifest }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import hashlib
+          import zipfile
+          import subprocess
+          from pathlib import Path
+
+          root = Path("review")
+          hardened = os.environ.get(
+              "HARDEN_MANIFEST", ""
+          ).lower() == "true"
+
+          tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/30.0.3"
+
+          lines = [
+              "SMARTTUBE SECURITY REPORT",
+              "=========================",
+              f"Hardening enabled: {hardened}",
+              f"Source commit: {(root / 'source-commit.txt').read_text().strip()}",
+              "",
+              "SUBMODULES",
+              (root / "submodules.txt").read_text(),
+              "SOURCE PATCH",
+              (root / "security.patch").read_text() or "No changes",
+          ]
+
+          known_names = {
+              "libneunative.so",
+              "libalphasdk.so"
+          }
+
+          policy_ok = True
+
+          apks = sorted(root.glob("*.apk"))
+          assert apks, "No APK files found"
+
+          for apk in apks:
+              lines.extend([
+                  "",
+                  "=" * 60,
+                  f"APK: {apk.name}",
+                  f"Size: {apk.stat().st_size} bytes",
+              ])
+
+              with apk.open("rb") as f:
+                  digest = hashlib.file_digest(f, "sha256").hexdigest()
+
+              lines.append(f"SHA256: {digest}")
+
+              permissions = Path(
+                  str(apk) + ".permissions.txt"
+              ).read_text()
+
+              manifest = Path(
+                  str(apk) + ".manifest.txt"
+              ).read_text()
+
+              lines.extend(["", "PERMISSIONS", permissions])
+
+              lines.append("MANIFEST CONFIGURATION")
+
+              for flag in [
+                  "allowBackup",
+                  "usesCleartextTraffic",
+                  "debuggable",
+                  "networkSecurityConfig"
+              ]:
+                  matches = [
+                      line.strip()
+                      for line in manifest.splitlines()
+                      if f"android:{flag}(" in line
+                  ]
+                  lines.append(
+                      f"{flag}: " +
+                      ("; ".join(matches) if matches else "Not explicit")
+                  )
+
+                  if hardened and flag in [
+                      "allowBackup",
+                      "usesCleartextTraffic"
+                  ]:
+                      explicit_false = (
+                          len(matches) == 1 and
+                          re.search(
+                              r"=\(type 0x12\)0x0+\s*$",
+                              matches[0]
+                          ) is not None
+                      )
+                      lines.append(
+                          f"Policy check: {'PASS' if explicit_false else 'REVIEW REQUIRED'}"
+                      )
+                      policy_ok &= explicit_false
+
+              for permission in [
+                  "REQUEST_INSTALL_PACKAGES",
+                  "REQUEST_DELETE_PACKAGES"
+              ]:
+                  present = (
+                      "android.permission." + permission
+                  ) in permissions
+
+                  lines.append(
+                      f"{permission}: {'PRESENT' if present else 'ABSENT'}"
+                  )
+
+                  if hardened and present:
+                      policy_ok = False
+
+              lines.extend(["", "NATIVE LIBRARIES"])
+
+              with zipfile.ZipFile(apk) as z:
+                  libraries = [
+                      item for item in z.infolist()
+                      if item.filename.lower().endswith(".so")
+                  ]
+
+                  lines.append(
+                      f"Native library count: {len(libraries)}"
+                  )
+
+                  hits = []
+
+                  for item in libraries:
+                      with z.open(item) as f:
+                          digest = hashlib.file_digest(
+                              f, "sha256"
+                          ).hexdigest()
+
+                      lines.append(
+                          f"{digest}  {item.filename}"
+                      )
+
+                      if Path(item.filename).name.lower() in known_names:
+                          hits.append(item.filename)
+
+                  lines.append(
+                      "Historical malware filename matches: " +
+                      (", ".join(hits) if hits else "None found")
+                  )
+
+                  if hits:
+                      policy_ok = False
+
+              lines.extend(["", "SIGNATURE INSPECTION"])
+
+              result = subprocess.run(
+                  [
+                      str(tools / "apksigner"),
+                      "verify",
+                      "--verbose",
+                      "--print-certs",
+                      str(apk)
+                  ],
+                  capture_output=True,
+                  text=True
+              )
+
+              lines.append(f"Verification exit code: {result.returncode}")
+              lines.append(result.stdout)
+              lines.append(result.stderr)
+
+              if result.returncode == 0:
+                  lines.append("Valid signature detected: unexpected for review build")
+                  policy_ok = False
+              else:
+                  lines.append(
+                      "No valid signature verified. "
+                      "Expected for unsigned builds."
+                  )
+
+          lines.extend([
+              "",
+              "FINAL ASSESSMENT",
+              "Selected policy checks: " +
+              ("PASS" if policy_ok else "REVIEW REQUIRED"),
+              "This is a limited static inspection.",
+              "Passing does not establish that the APK is malware-free.",
+              "Runtime and dependency audits remain necessary."
+          ])
+
+          report = "\n".join(lines) + "\n"
+
+          (root / "SECURITY-REPORT.txt").write_text(report)
+
+          print(report)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## SmartTube Security Audit\n")
+              f.write("```text\n")
+              f.write(report)
+              f.write("```\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(
+                  "policy_ok=" +
+                  str(policy_ok).lower() + "\n"
+              )
+          PY
+
+      - name: Upload compact security report
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: SmartTube-Security-Report
+          path: review/SECURITY-REPORT.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Enforce security review policy
+        if: steps.audit.outputs.policy_ok != 'true'
+        run: |
+          echo "Security checks require further investigation."
+          exit 1
+
