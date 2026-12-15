@@ -1,0 +1,353 @@
+name: SmartTube Automated Hardening Lab
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.candidate }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        candidate: [v02-fallback, v03-core, v031-json]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install Android SDK components
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER"
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            "platforms;android-34" \
+            "build-tools;30.0.3" \
+            "ndk;21.0.6113669"
+
+      - name: Apply initial hardening
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('smarttubetv/src/main/AndroidManifest.xml')
+          s = p.read_text()
+          replacements = {
+              'android:allowBackup="true"': 'android:allowBackup="false"',
+              'android:usesCleartextTraffic="true"': 'android:usesCleartextTraffic="false"',
+              'tools:replace="android:theme,android:allowBackup"': 'tools:replace="android:theme,android:allowBackup,android:usesCleartextTraffic"',
+          }
+          for old, new in replacements.items():
+              assert old in s, f'Missing expected setting: {old}'
+              s = s.replace(old, new, 1)
+          marker = '<uses-permission android:name="android.permission.INTERNET" />'
+          assert marker in s, 'Missing INTERNET permission marker'
+          for permission in ['REQUEST_INSTALL_PACKAGES', 'REQUEST_DELETE_PACKAGES']:
+              s = s.replace(marker, marker + '\n    <uses-permission android:name="android.permission.' + permission + '" tools:node="remove" />', 1)
+          p.write_text(s)
+          PY
+
+      - name: Select candidate dependencies
+        env:
+          CANDIDATE: ${{ matrix.candidate }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          candidate = os.environ['CANDIDATE']
+          p = Path('build.gradle')
+          s = p.read_text()
+          assert 'com.github.bumptech.glide:glide:4.16.0' in s
+          assert 'com.github.zjupure:webpdecoder:2.7.4.16.0' in s
+          assert 'SmartTube Hardened v0.3' not in s
+          if candidate != 'v02-fallback':
+              deps = [
+                  'com.google.protobuf:protobuf-javalite:3.25.8',
+                  'com.google.code.gson:gson:2.10.1',
+              ]
+              if candidate == 'v031-json':
+                  deps += ['net.minidev:json-smart:2.4.11',
+                           'net.minidev:accessors-smart:2.4.11']
+              block = '\nallprojects {\n    configurations.configureEach {\n        resolutionStrategy {\n'
+              block += ''.join("            force '" + d + "'\n" for d in deps)
+              block += '        }\n    }\n}\n'
+              p.write_text(s + block)
+          PY
+
+      - name: Record source information
+        run: |
+          mkdir -p review
+          git rev-parse HEAD > review/source-commit.txt
+          printf '%s\n' "$GITHUB_SHA" > review/workflow-commit.txt
+          printf '%s\n' '${{ matrix.candidate }}' > review/candidate.txt
+          git submodule status --recursive > review/submodules.txt
+          git diff > review/security.patch
+
+      - name: Resolve exact runtime versions
+        id: resolve
+        run: |
+          chmod +x gradlew
+          cat > "$RUNNER_TEMP/runtime-inventory.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+          import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+          gradle.projectsEvaluated {
+              def p = gradle.rootProject.project(':smarttubetv')
+              p.tasks.register('hardeningInventory') {
+                  doLast {
+                      def c = p.configurations.getByName('stfdroidReleaseRuntimeClasspath')
+                      def r = c.incoming.resolutionResult
+                      def missing = r.allDependencies.findAll { it instanceof UnresolvedDependencyResult }
+                      if (!missing.isEmpty()) {
+                          throw new GradleException('Unresolved runtime dependencies: ' + missing)
+                      }
+                      def ids = r.allComponents.collect { it.id }
+                          .findAll { it instanceof ModuleComponentIdentifier }
+                          .collect { "${it.group}:${it.module}:${it.version}".toString() }
+                          .unique().sort()
+                      def file = new File(gradle.rootProject.projectDir, 'review/RUNTIME-VERSIONS.txt')
+                      file.text = ids.join('\n') + '\n'
+                  }
+              }
+          }
+          GRADLE
+          set +e
+          ./gradlew -I "$RUNNER_TEMP/runtime-inventory.gradle" :smarttubetv:hardeningInventory --no-daemon --console=plain > review/resolve.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ] && grep -Eqi '429|Too Many Requests' review/resolve.log; then
+            sleep 60
+            ./gradlew -I "$RUNNER_TEMP/runtime-inventory.gradle" :smarttubetv:hardeningInventory --no-daemon --console=plain >> review/resolve.log 2>&1
+            rc=$?
+          fi
+          set -e
+          tail -n 60 review/resolve.log
+          exit "$rc"
+
+      - name: Verify candidate versions
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          actual = dict(line.strip().rsplit(':', 1) for line in Path('review/RUNTIME-VERSIONS.txt').read_text().splitlines() if line.strip())
+          candidate = Path('review/candidate.txt').read_text().strip()
+          expected = {
+              'com.github.bumptech.glide:glide': '4.16.0',
+              'com.github.bumptech.glide:annotations': '4.16.0',
+              'com.github.bumptech.glide:gifdecoder': '4.16.0',
+              'com.github.bumptech.glide:disklrucache': '4.16.0',
+              'com.github.zjupure:webpdecoder': '2.7.4.16.0',
+              'com.google.protobuf:protobuf-javalite': '3.17.3' if candidate == 'v02-fallback' else '3.25.8',
+              'com.google.code.gson:gson': '2.8.2' if candidate == 'v02-fallback' else '2.10.1',
+              'net.minidev:json-smart': '2.4.11' if candidate == 'v031-json' else '2.3',
+              'net.minidev:accessors-smart': '2.4.11' if candidate == 'v031-json' else '1.2',
+          }
+          rows = [f'{k}: expected {v}, resolved {actual.get(k, "MISSING")}' for k,v in expected.items()]
+          report = '\n'.join(rows) + '\n'
+          Path('review/VERSION-CHECK.txt').write_text(report)
+          print(report)
+          assert all(actual.get(k) == v for k,v in expected.items()), 'Version mismatch'
+          PY
+
+      - name: Build unsigned APK
+        id: compile
+        run: |
+          test ! -f keystore.properties
+          chmod +x gradlew
+          set +e
+          ./gradlew :smarttubetv:assembleStfdroidRelease --no-daemon --console=plain > review/build.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ] && grep -Eqi '429|Too Many Requests' review/build.log; then
+            sleep 60
+            ./gradlew :smarttubetv:assembleStfdroidRelease --no-daemon --console=plain >> review/build.log 2>&1
+            rc=$?
+          fi
+          set -e
+          tail -n 80 review/build.log
+          exit "$rc"
+
+      - name: Inspect APKs
+        run: |
+          find smarttubetv/build/outputs/apk -name '*.apk' -exec cp {} review/ \;
+          cd review
+          test "$(find . -maxdepth 1 -name '*.apk' | wc -l)" -eq 4
+          sha256sum *.apk > SHA256SUMS.txt
+          for apk in *.apk; do
+            "$ANDROID_HOME/build-tools/30.0.3/aapt" dump permissions "$apk" > "$apk.permissions.txt"
+            unzip -l "$apk" > "$apk.contents.txt"
+            "$ANDROID_HOME/build-tools/30.0.3/aapt" dump xmltree "$apk" AndroidManifest.xml > "$apk.manifest.txt"
+          done
+
+      - name: Automated security audit
+        id: audit
+        env:
+          HARDEN_MANIFEST: "true"
+        run: |
+          python3 - <<'PY'
+          import os, re, hashlib, zipfile, subprocess
+          from pathlib import Path
+          root = Path('review')
+          hardened = os.environ['HARDEN_MANIFEST'].lower() == 'true'
+          tools = Path(os.environ['ANDROID_HOME']) / 'build-tools/30.0.3'
+          lines = ['SMARTTUBE SECURITY REPORT', f'Hardening enabled: {hardened}']
+          for name in ['source-commit.txt', 'submodules.txt', 'security.patch', 'SHA256SUMS.txt']:
+              lines += ['', name, (root / name).read_text() or 'No changes']
+          ok = True
+          apks = sorted(root.glob('*.apk'))
+          assert apks, 'No APK files found'
+          for apk in apks:
+              lines += ['', f'APK: {apk.name}', f'Size: {apk.stat().st_size} bytes']
+              permissions = Path(str(apk) + '.permissions.txt').read_text()
+              manifest = Path(str(apk) + '.manifest.txt').read_text()
+              lines += ['PERMISSIONS', permissions, 'MANIFEST CONFIGURATION']
+              for flag in ['allowBackup', 'usesCleartextTraffic', 'debuggable', 'networkSecurityConfig']:
+                  matches = [line.strip() for line in manifest.splitlines() if f'android:{flag}(' in line]
+                  lines.append(flag + ': ' + ('; '.join(matches) or 'Not explicit'))
+                  if hardened and flag in ['allowBackup', 'usesCleartextTraffic']:
+                      passed = len(matches) == 1 and bool(re.search(r'=\(type 0x12\)0x0+\s*$', matches[0]))
+                      ok = ok and passed
+                      lines.append('Policy: ' + ('PASS' if passed else 'REVIEW REQUIRED'))
+              for permission in ['REQUEST_INSTALL_PACKAGES', 'REQUEST_DELETE_PACKAGES']:
+                  present = ('android.permission.' + permission) in permissions
+                  lines.append(permission + ': ' + ('PRESENT' if present else 'ABSENT'))
+                  if hardened and present:
+                      ok = False
+              lines.append('NATIVE LIBRARIES')
+              with zipfile.ZipFile(apk) as z:
+                  libs = [i for i in z.infolist() if i.filename.lower().endswith('.so')]
+                  hits = []
+                  for item in libs:
+                      with z.open(item) as f:
+                          digest = hashlib.file_digest(f, 'sha256').hexdigest()
+                      lines.append(f'{digest}  {item.filename}')
+                      if Path(item.filename).name.lower() in {'libneunative.so', 'libalphasdk.so'}:
+                          hits.append(item.filename)
+                  lines.append('Historical malware filename matches: ' + (', '.join(hits) or 'None found'))
+                  if hits:
+                      ok = False
+              result = subprocess.run([str(tools / 'apksigner'), 'verify', '--verbose', '--print-certs', str(apk)], capture_output=True, text=True)
+              lines += ['SIGNATURE INSPECTION', f'Exit code: {result.returncode}', result.stdout, result.stderr]
+              if result.returncode == 0:
+                  lines.append('Unexpected valid signature on review build')
+                  ok = False
+              else:
+                  lines.append('No valid signature verified; this does not prove the APK is unsigned.')
+          lines += ['', 'FINAL ASSESSMENT', 'Selected policy checks: ' + ('PASS' if ok else 'REVIEW REQUIRED'), 'Limited static inspection only; not proof of malware-free software.']
+          report = '\n'.join(lines) + '\n'
+          (root / 'SECURITY-REPORT.txt').write_text(report)
+          print(report)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('policy_ok=' + str(ok).lower() + '\n')
+          PY
+
+      - name: Enforce selected manifest and filename policy
+        id: policy
+        if: steps.audit.outcome == 'success'
+        run: |
+          test '${{ steps.audit.outputs.policy_ok }}' = 'true'
+
+      - name: Query known runtime advisories
+        if: always()
+        id: osv
+        run: |
+          mkdir -p review
+          python3 - <<'PY'
+          import json, urllib.request
+          from pathlib import Path
+          root = Path('review')
+          p = root / 'RUNTIME-VERSIONS.txt'
+          out = ['OSV Maven runtime advisory lookup (not a malware scan)']
+          try:
+              entries = [line.rsplit(':', 1) for line in p.read_text().splitlines() if line.strip()]
+              assert entries, 'No resolved components'
+              count = 0
+              for start in range(0, len(entries), 50):
+                  group = entries[start:start+50]
+                  queries = [{'package': {'name': n, 'ecosystem': 'Maven'}, 'version': v} for n,v in group]
+                  request = urllib.request.Request('https://api.osv.dev/v1/querybatch', data=json.dumps({'queries': queries}).encode(), headers={'Content-Type': 'application/json'}, method='POST')
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      results = json.load(response)['results']
+                  assert len(results) == len(group), 'Incomplete OSV response'
+                  for (n,v), result in zip(group, results):
+                      if result.get('next_page_token'):
+                          raise RuntimeError('Paginated results: scan incomplete')
+                      ids = sorted({x['id'] for x in result.get('vulns', [])})
+                      if ids:
+                          count += 1
+                          out.append(n + ':' + v + ' | ' + ', '.join(ids))
+              out += [f'Queried: {len(entries)} resolved Maven coordinates', f'Coordinates with advisory matches: {count}', 'OSV lookup completed; matches require applicability review.']
+              (root/'OSV-STATUS.txt').write_text('COMPLETE\n')
+          except Exception as e:
+              out.append(f'INCOMPLETE: {type(e).__name__}: {e}')
+              (root/'OSV-STATUS.txt').write_text('INCOMPLETE\n')
+          out.append('Excludes local source modules, native binary internals, build classpath and unlisted vulnerabilities.')
+          (root/'OSV-REPORT.txt').write_text('\n'.join(out) + '\n')
+          print('\n'.join(out))
+          PY
+
+      - name: Create concise result even on failure
+        if: always()
+        env:
+          CANDIDATE: ${{ matrix.candidate }}
+          RESOLVE: ${{ steps.resolve.outcome }}
+          COMPILE: ${{ steps.compile.outcome }}
+          AUDIT: ${{ steps.audit.outcome }}
+          POLICY: ${{ steps.policy.outcome }}
+        run: |
+          mkdir -p review
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          root = Path('review')
+          lines = ['SMARTTUBE EXPERIMENTAL HARDENING RESULT']
+          for key in ['CANDIDATE','RESOLVE','COMPILE','AUDIT','POLICY']:
+              lines.append(key + ': ' + os.environ.get(key, 'unknown'))
+          for name in ['source-commit.txt','workflow-commit.txt','VERSION-CHECK.txt','OSV-REPORT.txt']:
+              p = root/name
+              if p.exists():
+                  lines += ['', name, p.read_text()]
+          for name in ['resolve.log','build.log']:
+              p = root/name
+              if p.exists():
+                  matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
+                  lines += ['', name + ' (selected messages)', '\n'.join(matches[:60]) or 'No matching messages']
+          lines += ['', 'Experimental unsigned build only. Not approved for installation.']
+          report = '\n'.join(lines) + '\n'
+          (root/'RESULT.txt').write_text(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('## Candidate result\n\n```text\n' + report + '```\n')
+          print(report)
+          PY
+
+      - name: Upload small reports even on failure
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Report-${{ matrix.candidate }}
+          path: |
+            review/*.txt
+            review/*.patch
+            review/*.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Retain successful unsigned APKs
+        if: steps.policy.outcome == 'success' && success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Unsigned-${{ matrix.candidate }}
+          path: review/*.apk
+          if-no-files-found: error
+          retention-days: 30
