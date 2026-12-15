@@ -1,0 +1,732 @@
+name: SmartTube Hardening Lab - Round 7 Deep Inspection
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.candidate }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        candidate: [v044-http412]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install Android SDK components
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER"
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            "platforms;android-34" \
+            "build-tools;30.0.3" \
+            "ndk;21.0.6113669"
+
+      - name: Apply initial hardening
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('smarttubetv/src/main/AndroidManifest.xml')
+          s = p.read_text()
+          replacements = {
+              'android:allowBackup="true"': 'android:allowBackup="false"',
+              'android:usesCleartextTraffic="true"': 'android:usesCleartextTraffic="false"',
+              'tools:replace="android:theme,android:allowBackup"': 'tools:replace="android:theme,android:allowBackup,android:usesCleartextTraffic"',
+          }
+          for old, new in replacements.items():
+              assert old in s, f'Missing expected setting: {old}'
+              s = s.replace(old, new, 1)
+          marker = '<uses-permission android:name="android.permission.INTERNET" />'
+          assert marker in s, 'Missing INTERNET permission marker'
+          for permission in ['REQUEST_INSTALL_PACKAGES', 'REQUEST_DELETE_PACKAGES']:
+              s = s.replace(marker, marker + '\n    <uses-permission android:name="android.permission.' + permission + '" tools:node="remove" />', 1)
+          p.write_text(s)
+          PY
+
+      - name: Select candidate dependencies
+        env:
+          CANDIDATE: ${{ matrix.candidate }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          candidate = os.environ['CANDIDATE']
+          p = Path('build.gradle')
+          s = p.read_text()
+          assert 'com.github.bumptech.glide:glide:4.16.0' in s
+          assert 'com.github.zjupure:webpdecoder:2.7.4.16.0' in s
+          assert 'SmartTube Hardened v0.3' not in s
+          deps = [
+              'com.google.protobuf:protobuf-javalite:3.25.8',
+              'com.google.code.gson:gson:2.10.1',
+              'net.minidev:json-smart:2.4.11',
+              'net.minidev:accessors-smart:2.4.11',
+          ]
+          if candidate in ('v044-http412', 'v044-http411'):
+              deps += ['com.google.guava:guava:33.7.2-android']
+          if candidate in ('v044-http412', 'v044-http411'):
+              deps += ['com.jayway.jsonpath:json-path:2.9.0']
+          if candidate in ('v044-http412', 'v044-http411'):
+              deps += ['com.squareup.okhttp3:' + name + ':' + ('4.12.0' if candidate == 'v044-http412' else '4.11.0')
+                       for name in ('okhttp', 'okhttp-dnsoverhttps', 'logging-interceptor', 'okhttp-brotli')]
+              deps += ['com.squareup.okio:okio:3.4.0', 'com.squareup.okio:okio-jvm:3.4.0']
+              deps += ['org.jetbrains.kotlin:' + name + ':1.8.22'
+                       for name in ('kotlin-stdlib', 'kotlin-stdlib-common', 'kotlin-stdlib-jdk7', 'kotlin-stdlib-jdk8')]
+          block = '\nallprojects {\n    configurations.configureEach {\n        resolutionStrategy {\n'
+          block += ''.join("            force '" + d + "'\n" for d in deps)
+          block += '        }\n    }\n}\n'
+          block += "\nproject(':youtubeapi') {\n    plugins.withId('com.android.library') {\n        dependencies.add('implementation', 'com.google.code.findbugs:jsr305:3.0.2')\n    }\n}\n"
+          p.write_text(s + block)
+          PY
+
+      - name: Apply compiler override and OkHttp source migration
+        id: migration
+        env:
+          CANDIDATE: ${{ matrix.candidate }}
+        run: |
+          mkdir -p review
+          set -o pipefail
+          python3 - <<'PY' 2>&1 | tee review/migration.log
+          import os, re
+          from pathlib import Path
+          candidate = os.environ['CANDIDATE']
+          version = '8.8.34'
+          p = Path('settings.gradle')
+          s = p.read_text()
+          assert 'com.android.tools:r8:' not in s, 'Existing R8 override: manual review required'
+          block = ('\n    buildscript {\n'
+                   '        repositories {\n'
+                   '            google()\n'
+                   '            mavenCentral()\n'
+                   '        }\n'
+                   '        dependencies {\n'
+                   '            classpath("com.android.tools:r8:' + version + '")\n'
+                   '        }\n'
+                   '    }\n')
+          matches = list(re.finditer(r'(?m)^\s*pluginManagement\s*\{', s))
+          assert len(matches) <= 1, 'Unexpected settings layout'
+          if matches:
+              pos = matches[0].end()
+              s = s[:pos] + block + s[pos:]
+          else:
+              s = 'pluginManagement {' + block + '}\n\n' + s
+          p.write_text(s)
+          edits = ['Explicit :youtubeapi implementation dependency: com.google.code.findbugs:jsr305:3.0.2']
+          for rel in ('youtubeapi/app/potokennp2/core/PoTokenProvider.java',
+                      'youtubeapi/app/potokennp2/core/PoTokenResult.java',
+                      'googlecommon/common/helpers/RandomStringFromAlphabetGenerator.java'):
+              source = Path('MediaServiceCore/youtubeapi/src/main/java/com/liskovsoft') / rel
+              assert source.is_file(), f'Missing expected Java file: {source}'
+              imports = re.findall(r'(?m)^\s*import\s+(javax\.annotation\.[\w.]+)\s*;', source.read_text())
+              edits.append(f'{rel}: javax.annotation imports: {imports}')
+          if candidate in ('v044-http412', 'v044-http411'):
+              path = 'sharedutils/src/main/java/com/liskovsoft/sharedutils/okhttp/DohProviders.kt'
+              for root in ('SharedModules', 'MediaServiceCore/SharedModules'):
+                  p = Path(root) / path
+                  assert p.is_file(), f'Missing expected source: {p}'
+                  s = p.read_text()
+                  pattern = r'\bHttpUrl\s*\.\s*parse\s*\('
+                  assert len(re.findall(pattern, s)) == 1, f'Expected exactly one HttpUrl.parse call: {p}'
+                  assert 'hardenedParseHttpUrl' not in s
+                  s = re.sub(pattern, 'hardenedParseHttpUrl(', s, count=1)
+                  package = re.search(r'(?m)^package[^\n]+\n', s)
+                  assert package, f'No Kotlin package declaration: {p}'
+                  imp = 'import okhttp3.HttpUrl.Companion.toHttpUrlOrNull'
+                  if imp not in s:
+                      s = s[:package.end()] + '\n' + imp + '\n' + s[package.end():]
+                  s += '\n\nprivate fun hardenedParseHttpUrl(value: String): okhttp3.HttpUrl? = value.toHttpUrlOrNull()\n'
+                  p.write_text(s)
+                  edits.append(str(p))
+              # Upgrade the root Kotlin plugin declaration, not just runtime jars.
+              p = Path('build.gradle')
+              s = p.read_text()
+              pattern = r"(?m)^(\s*classpath\s+)['\"]org\.jetbrains\.kotlin:kotlin-gradle-plugin:['\"]\s*\+\s*kotlinVersion\s*$"
+              matches = list(re.finditer(pattern, s))
+              assert len(matches) == 1, 'Unexpected Kotlin plugin declaration; inspect build.gradle'
+              s = re.sub(pattern, lambda m: m.group(1) + "'org.jetbrains.kotlin:kotlin-gradle-plugin:1.8.22'", s, count=1)
+              p.write_text(s)
+              edits.append(str(p) + ' (Kotlin Gradle plugin 1.8.22)')
+              # Only modify exact source lines reported by the compiler at the pinned commit.
+              base = Path('MediaServiceCore/youtubeapi/src/main/java/com/liskovsoft')
+              mapping = {
+                  'googleapi/drive3/DriveServiceInt.kt': {20: 'parse', 25: 'parse'},
+                  'googlecommon/common/helpers/RetrofitOkHttpHelper.kt': {76: 'headers', 81: 'url', 119: 'url'},
+                  'youtubeapi/app/nsigsolver/common/InfoExtractor.kt': {17: 'body'},
+                  'youtubeapi/app/potokennp2/generators/PoTokenV8.kt': {339: 'code', 345: 'body', 349: 'body'},
+                  'youtubeapi/app/potokennp2/generators/PoTokenWebView.kt': {366: 'code', 372: 'body', 376: 'body'},
+                  'youtubeapi/app/potokennp2/generators/PoTokenWebView2.kt': {349: 'code', 355: 'body', 359: 'body'},
+                  'youtubeapi/app/potokennp2/generators/PoTokenWebView3.kt': {354: 'code', 360: 'body', 364: 'body'},
+                  'youtubeapi/app/potokennp2/generators/PoTokenWebView4.kt': {479: 'code', 485: 'body', 489: 'body'},
+                  'youtubeapi/app/potokennp2/generators/TvPoTokenWebView4.kt': {524: 'code', 530: 'body', 534: 'body'},
+                  'youtubeapi/app/potokennp2/misc/JavaScriptUtil.kt': {72: 'body'},
+                  'youtubeapi/innertube/initialresponse/InitialResponseService.kt': {65: 'body'},
+              }
+              for rel, changes in mapping.items():
+                  p = base / rel
+                  assert p.is_file(), f'Missing source: {p}'
+                  s = p.read_text()
+                  lines = s.splitlines(keepends=True)
+                  for line_no, method in changes.items():
+                      assert 0 < line_no <= len(lines), f'Line missing: {p}:{line_no}'
+                      pattern = (r'(?<![\w.])MediaType\s*\.\s*parse\s*\(' if method == 'parse'
+                                 else r'\.\s*' + method + r'\s*\(\s*\)')
+                      replacement = 'hardenedParseMediaType(' if method == 'parse' else '.' + method
+                      assert len(re.findall(pattern, lines[line_no-1])) == 1, f'Unexpected source at {p}:{line_no}'
+                      lines[line_no-1] = re.sub(pattern, replacement, lines[line_no-1], count=1)
+                      edits.append(f'{p}:{line_no} ({method})')
+                  s = ''.join(lines)
+                  if 'parse' in changes.values():
+                      package = re.search(r'(?m)^package[^\n]+\n', s)
+                      assert package, f'No package: {p}'
+                      imp = 'import okhttp3.MediaType.Companion.toMediaTypeOrNull'
+                      if imp not in s:
+                          s = s[:package.end()] + '\n' + imp + '\n' + s[package.end():]
+                      s += '\n\nprivate fun hardenedParseMediaType(value: String): okhttp3.MediaType? = value.toMediaTypeOrNull()\n'
+                  p.write_text(s)
+          review = Path('review')
+          review.mkdir(exist_ok=True)
+          (review/'MIGRATION.txt').write_text('Requested R8/D8: ' + version + '\n' + '\n'.join(edits) + '\n')
+          print((review/'MIGRATION.txt').read_text())
+          PY
+
+      - name: Record source information
+        run: |
+          mkdir -p review
+          git rev-parse HEAD > review/source-commit.txt
+          printf '%s\n' "$GITHUB_SHA" > review/workflow-commit.txt
+          printf '%s\n' '${{ matrix.candidate }}' > review/candidate.txt
+          git submodule status --recursive > review/submodules.txt
+          git diff > review/security.patch
+          git -C MediaServiceCore diff > review/mediaservice.patch
+          git -C SharedModules diff > review/sharedmodules.patch
+          git -C MediaServiceCore/SharedModules diff > review/mediaservice-sharedmodules.patch
+
+      - name: Resolve exact runtime versions
+        id: resolve
+        run: |
+          chmod +x gradlew
+          cat > "$RUNNER_TEMP/runtime-inventory.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+          import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+          gradle.projectsEvaluated {
+              def p = gradle.rootProject.project(':smarttubetv')
+              p.tasks.register('hardeningInventory') {
+                  doLast {
+                      def loader = p.plugins.findPlugin('com.android.application').class.classLoader
+                      def version = loader.loadClass('com.android.tools.r8.Version').getMethod('getVersionString').invoke(null).toString()
+                      def location = loader.loadClass('com.android.tools.r8.D8').protectionDomain.codeSource.location.toString()
+                      def expected = '8.8.34'
+                      def info = new File(gradle.rootProject.projectDir, 'review/COMPILER.txt')
+                      info.text = "Expected R8/D8: ${expected}\nLoaded version: ${version}\nD8 code source: ${location}\n"
+                      println(info.text)
+                      if (!(version == expected || version.startsWith(expected + ' '))) {
+                          throw new GradleException('Unexpected R8/D8 version: ' + version)
+                      }
+                      def candidate = new File(gradle.rootProject.projectDir, 'review/candidate.txt').text.trim()
+                      if (['v044-http412', 'v044-http411'].contains(candidate)) {
+                          def modules = [':sharedutils', ':youtubeapi']
+                          modules.each { module ->
+                              def kp = gradle.rootProject.project(module)
+                              def kc = kp.configurations.findByName('kotlinCompilerClasspath')
+                              if (kc == null) throw new GradleException('Kotlin compiler classpath missing: ' + module)
+                              def compilers = kc.incoming.resolutionResult.allComponents.collect { it.id }
+                                  .findAll { it instanceof ModuleComponentIdentifier && it.group == 'org.jetbrains.kotlin' && it.module == 'kotlin-compiler-embeddable' }
+                              def versions = compilers.collect { it.version }.unique()
+                              info.append("Kotlin compiler ${module}: ${versions}\n")
+                              if (versions != ['1.8.22']) throw new GradleException('Unexpected Kotlin compiler: ' + module + ' ' + versions)
+                          }
+                      }
+                      def yp = gradle.rootProject.project(':youtubeapi')
+                      def jc = yp.configurations.getByName('stfdroidReleaseCompileClasspath')
+                      def annotations = jc.incoming.resolutionResult.allComponents.collect { it.id }
+                          .findAll { it instanceof ModuleComponentIdentifier && it.group == 'com.google.code.findbugs' && it.module == 'jsr305' }
+                          .collect { it.version }.unique()
+                      info.append("JSR305 :youtubeapi compile classpath: ${annotations}\n")
+                      if (annotations != ['3.0.2']) throw new GradleException('JSR305 missing or wrong version: ' + annotations)
+                      gradle.rootProject.allprojects.each { module ->
+                          def kc = module.configurations.findByName('kotlinCompilerClasspath')
+                          if (kc != null && kc.canBeResolved) {
+                              try {
+                                  def versions = kc.incoming.resolutionResult.allComponents.collect { it.id }
+                                      .findAll { it instanceof ModuleComponentIdentifier && it.group == 'org.jetbrains.kotlin' && it.module == 'kotlin-compiler-embeddable' }
+                                      .collect { it.version }.unique()
+                                  info.append("Kotlin inventory ${module.path}: ${versions}\n")
+                                  if (versions != ['1.8.22']) throw new GradleException('Unexpected Kotlin compiler: ' + module.path + ' ' + versions)
+                              } catch (Exception e) {
+                                  info.append("Kotlin inventory ${module.path}: unavailable (${e.class.simpleName})\n")
+                                  throw e
+                              }
+                          }
+                      }
+                      def c = p.configurations.getByName('stfdroidReleaseRuntimeClasspath')
+                      def r = c.incoming.resolutionResult
+                      def missing = r.allDependencies.findAll { it instanceof UnresolvedDependencyResult }
+                      if (!missing.isEmpty()) {
+                          missing.each { dependency ->
+                              def cause = dependency.failure
+                              while (cause != null) {
+                                  println('Could not resolve: ' + cause.message)
+                                  cause = cause.cause
+                              }
+                          }
+                          throw new GradleException('Unresolved runtime dependencies: ' + missing)
+                      }
+                      def ids = r.allComponents.collect { it.id }
+                          .findAll { it instanceof ModuleComponentIdentifier }
+                          .collect { "${it.group}:${it.module}:${it.version}".toString() }
+                          .unique().sort()
+                      def file = new File(gradle.rootProject.projectDir, 'review/RUNTIME-VERSIONS.txt')
+                      file.text = ids.join('\n') + '\n'
+                  }
+              }
+          }
+          GRADLE
+          set +e
+          ./gradlew -I "$RUNNER_TEMP/runtime-inventory.gradle" :smarttubetv:hardeningInventory --no-daemon --console=plain > review/resolve.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ] && grep -Eqi '429|Too Many Requests' review/resolve.log; then
+            sleep 60
+            ./gradlew -I "$RUNNER_TEMP/runtime-inventory.gradle" :smarttubetv:hardeningInventory --no-daemon --console=plain >> review/resolve.log 2>&1
+            rc=$?
+          fi
+          set -e
+          tail -n 60 review/resolve.log
+          exit "$rc"
+
+      - name: Verify candidate versions
+        id: versions
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          actual = dict(line.strip().rsplit(':', 1) for line in Path('review/RUNTIME-VERSIONS.txt').read_text().splitlines() if line.strip())
+          candidate = Path('review/candidate.txt').read_text().strip()
+          expected = {
+              'com.github.bumptech.glide:glide': '4.16.0',
+              'com.github.bumptech.glide:annotations': '4.16.0',
+              'com.github.bumptech.glide:gifdecoder': '4.16.0',
+              'com.github.bumptech.glide:disklrucache': '4.16.0',
+              'com.github.zjupure:webpdecoder': '2.7.4.16.0',
+              'com.google.protobuf:protobuf-javalite': '3.25.8',
+              'com.google.code.gson:gson': '2.10.1',
+              'net.minidev:json-smart': '2.4.11',
+              'net.minidev:accessors-smart': '2.4.11',
+              'com.google.guava:guava': '33.7.2-android' if candidate in ('v044-http412', 'v044-http411') else '31.1-android',
+              'com.jayway.jsonpath:json-path': '2.9.0' if candidate in ('v044-http412', 'v044-http411') else '2.4.0',
+              'dnsjava:dnsjava': '2.1.9',
+              'com.google.code.findbugs:jsr305': '3.0.2',
+          }
+          if candidate in ('v044-http412', 'v044-http411'):
+              expected.update({'com.squareup.okhttp3:' + name: ('4.12.0' if candidate == 'v044-http412' else '4.11.0')
+                               for name in ('okhttp', 'okhttp-dnsoverhttps', 'logging-interceptor', 'okhttp-brotli')})
+              expected.update({'com.squareup.okio:okio-jvm': '3.4.0'})
+              if 'com.squareup.okio:okio' in actual:
+                  expected['com.squareup.okio:okio'] = '3.4.0'
+              expected.update({'org.jetbrains.kotlin:' + name: '1.8.22'
+                               for name in ('kotlin-stdlib', 'kotlin-stdlib-common', 'kotlin-stdlib-jdk7', 'kotlin-stdlib-jdk8')
+                               if name == 'kotlin-stdlib' or 'org.jetbrains.kotlin:' + name in actual})
+          else:
+              expected.update({'com.squareup.okhttp3:okhttp': '3.12.13', 'com.squareup.okio:okio': '2.10.0'})
+          rows = [f'{k}: expected {v}, resolved {actual.get(k, "MISSING")}' for k,v in expected.items()]
+          report = '\n'.join(rows) + '\n'
+          Path('review/VERSION-CHECK.txt').write_text(report)
+          print(report)
+          assert all(actual.get(k) == v for k,v in expected.items()), 'Version mismatch'
+          PY
+
+      - name: Build unsigned APK
+        id: compile
+        run: |
+          test ! -f keystore.properties
+          chmod +x gradlew
+          set +e
+          ./gradlew :smarttubetv:assembleStfdroidRelease --no-daemon --console=plain --no-parallel --max-workers=1 --stacktrace > review/build.log 2>&1
+          rc=$?
+          if [ "$rc" -ne 0 ] && grep -Eqi '429|Too Many Requests' review/build.log; then
+            sleep 60
+            ./gradlew :smarttubetv:assembleStfdroidRelease --no-daemon --console=plain --no-parallel --max-workers=1 --stacktrace >> review/build.log 2>&1
+            rc=$?
+          fi
+          set -e
+          tail -n 80 review/build.log
+          if [ "$rc" -eq 0 ] && grep -Fq 'Module was compiled with an incompatible version of Kotlin' review/build.log; then
+            echo 'REVIEW REQUIRED: Kotlin metadata mismatch in build log; withholding APK artifacts.' | tee -a review/build.log
+            exit 1
+          fi
+          exit "$rc"
+
+      - name: Inspect APKs
+        run: |
+          find smarttubetv/build/outputs/apk -name '*.apk' -exec cp {} review/ \;
+          cd review
+          test "$(find . -maxdepth 1 -name '*.apk' | wc -l)" -eq 4
+          sha256sum *.apk > SHA256SUMS.txt
+          for apk in *.apk; do
+            "$ANDROID_HOME/build-tools/30.0.3/aapt" dump permissions "$apk" > "$apk.permissions.txt"
+            unzip -l "$apk" > "$apk.contents.txt"
+            "$ANDROID_HOME/build-tools/30.0.3/aapt" dump xmltree "$apk" AndroidManifest.xml > "$apk.manifest.txt"
+          done
+
+      - name: Automated security audit
+        id: audit
+        env:
+          HARDEN_MANIFEST: "true"
+        run: |
+          python3 - <<'PY'
+          import os, re, hashlib, zipfile, subprocess
+          from pathlib import Path
+          root = Path('review')
+          hardened = os.environ['HARDEN_MANIFEST'].lower() == 'true'
+          tools = Path(os.environ['ANDROID_HOME']) / 'build-tools/30.0.3'
+          lines = ['SMARTTUBE SECURITY REPORT', f'Hardening enabled: {hardened}']
+          for name in ['source-commit.txt', 'submodules.txt', 'security.patch', 'SHA256SUMS.txt']:
+              lines += ['', name, (root / name).read_text() or 'No changes']
+          ok = True
+          apks = sorted(root.glob('*.apk'))
+          assert apks, 'No APK files found'
+          for apk in apks:
+              lines += ['', f'APK: {apk.name}', f'Size: {apk.stat().st_size} bytes']
+              permissions = Path(str(apk) + '.permissions.txt').read_text()
+              manifest = Path(str(apk) + '.manifest.txt').read_text()
+              lines += ['PERMISSIONS', permissions, 'MANIFEST CONFIGURATION']
+              for flag in ['allowBackup', 'usesCleartextTraffic', 'debuggable', 'networkSecurityConfig']:
+                  matches = [line.strip() for line in manifest.splitlines() if f'android:{flag}(' in line]
+                  lines.append(flag + ': ' + ('; '.join(matches) or 'Not explicit'))
+                  if hardened and flag in ['allowBackup', 'usesCleartextTraffic']:
+                      passed = len(matches) == 1 and bool(re.search(r'=\(type 0x12\)0x0+\s*$', matches[0]))
+                      ok = ok and passed
+                      lines.append('Policy: ' + ('PASS' if passed else 'REVIEW REQUIRED'))
+              for permission in ['REQUEST_INSTALL_PACKAGES', 'REQUEST_DELETE_PACKAGES']:
+                  present = ('android.permission.' + permission) in permissions
+                  lines.append(permission + ': ' + ('PRESENT' if present else 'ABSENT'))
+                  if hardened and present:
+                      ok = False
+              lines.append('NATIVE LIBRARIES')
+              with zipfile.ZipFile(apk) as z:
+                  libs = [i for i in z.infolist() if i.filename.lower().endswith('.so')]
+                  hits = []
+                  for item in libs:
+                      with z.open(item) as f:
+                          digest = hashlib.file_digest(f, 'sha256').hexdigest()
+                      lines.append(f'{digest}  {item.filename}')
+                      if Path(item.filename).name.lower() in {'libneunative.so', 'libalphasdk.so'}:
+                          hits.append(item.filename)
+                  lines.append('Historical malware filename matches: ' + (', '.join(hits) or 'None found'))
+                  if hits:
+                      ok = False
+              result = subprocess.run([str(tools / 'apksigner'), 'verify', '--verbose', '--print-certs', str(apk)], capture_output=True, text=True)
+              lines += ['SIGNATURE INSPECTION', f'Exit code: {result.returncode}', result.stdout, result.stderr]
+              if result.returncode == 0:
+                  lines.append('Unexpected valid signature on review build')
+                  ok = False
+              else:
+                  lines.append('No valid signature verified; this does not prove the APK is unsigned.')
+          lines += ['', 'FINAL ASSESSMENT', 'Selected policy checks: ' + ('PASS' if ok else 'REVIEW REQUIRED'), 'Limited static inspection only; not proof of malware-free software.']
+          report = '\n'.join(lines) + '\n'
+          (root / 'SECURITY-REPORT.txt').write_text(report)
+          print(report)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('policy_ok=' + str(ok).lower() + '\n')
+          PY
+
+      - name: Enforce selected manifest and filename policy
+        id: policy
+        if: steps.audit.outcome == 'success'
+        run: |
+          test '${{ steps.audit.outputs.policy_ok }}' = 'true'
+
+      - name: Query known runtime advisories
+        if: always()
+        id: osv
+        run: |
+          mkdir -p review
+          python3 - <<'PY'
+          import json, urllib.request
+          from pathlib import Path
+          root = Path('review')
+          p = root / 'RUNTIME-VERSIONS.txt'
+          out = ['OSV Maven runtime advisory lookup (not a malware scan)']
+          try:
+              entries = [line.rsplit(':', 1) for line in p.read_text().splitlines() if line.strip()]
+              assert entries, 'No resolved components'
+              count = 0
+              for start in range(0, len(entries), 50):
+                  group = entries[start:start+50]
+                  queries = [{'package': {'name': n, 'ecosystem': 'Maven'}, 'version': v} for n,v in group]
+                  request = urllib.request.Request('https://api.osv.dev/v1/querybatch', data=json.dumps({'queries': queries}).encode(), headers={'Content-Type': 'application/json'}, method='POST')
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      results = json.load(response)['results']
+                  assert len(results) == len(group), 'Incomplete OSV response'
+                  for (n,v), result in zip(group, results):
+                      if result.get('next_page_token'):
+                          raise RuntimeError('Paginated results: scan incomplete')
+                      ids = sorted({x['id'] for x in result.get('vulns', [])})
+                      if ids:
+                          count += 1
+                          out.append(n + ':' + v + ' | ' + ', '.join(ids))
+              out += [f'Queried: {len(entries)} resolved Maven coordinates', f'Coordinates with advisory matches: {count}', 'OSV lookup completed; matches require applicability review.']
+              (root/'OSV-STATUS.txt').write_text('COMPLETE\n')
+          except Exception as e:
+              out.append(f'INCOMPLETE: {type(e).__name__}: {e}')
+              (root/'OSV-STATUS.txt').write_text('INCOMPLETE\n')
+          out.append('Excludes local source modules, native binary internals, build classpath and unlisted vulnerabilities.')
+          (root/'OSV-REPORT.txt').write_text('\n'.join(out) + '\n')
+          print('\n'.join(out))
+          PY
+
+      - name: Inventory resolved artifact files (offline)
+        id: artifacts
+        if: steps.policy.outcome == 'success'
+        continue-on-error: true
+        run: |
+          cat > "$RUNNER_TEMP/artifact-inventory.gradle" <<'GRADLE'
+          gradle.projectsEvaluated {
+              def p = gradle.rootProject.project(':smarttubetv')
+              p.tasks.register('deepArtifactInventory') {
+                  doLast {
+                      def c = p.configurations.getByName('stfdroidReleaseRuntimeClasspath')
+                      def rows = c.resolvedConfiguration.resolvedArtifacts.collect { a ->
+                          [a.moduleVersion.id.toString(), a.file.absolutePath].join('\t')
+                      }.unique().sort()
+                      new File(System.getenv('RUNNER_TEMP'), 'deep-artifacts.tsv').text = rows.join('\n') + '\n'
+                  }
+              }
+          }
+          GRADLE
+          ./gradlew -I "$RUNNER_TEMP/artifact-inventory.gradle" :smarttubetv:deepArtifactInventory --offline --no-daemon --console=plain > review/artifact-inventory.log 2>&1
+          test -s "$RUNNER_TEMP/deep-artifacts.tsv"
+
+      - name: Deep source and native inspection
+        id: deep
+        if: steps.policy.outcome == 'success'
+        run: |
+          python3 - <<'PY'
+          import os, re, hashlib, zipfile, subprocess, collections
+          from pathlib import Path, PurePosixPath
+          root = Path('review')
+          def sha(data): return hashlib.sha256(data).hexdigest()
+          def file_sha(p):
+              with p.open('rb') as f: return hashlib.file_digest(f, 'sha256').hexdigest()
+          # Only tracked files, including nested pinned submodules; never print source text or secret values.
+          paths = [Path(os.fsdecode(x)) for x in subprocess.check_output(['git','ls-files','--recurse-submodules','-z']).split(b'\0') if x]
+          paths = [p for p in paths if p.is_file() and not p.is_symlink()]
+          patterns = {
+            'DNSJava': r'\borg\.xbill\.DNS\b|\bdnsjava\b|\bValidatingResolver\b',
+            'DNS/network resolver': r'\b(?:DnsOverHttps|DnsResolver|SimpleResolver|ExtendedResolver|ResolverConfig|InetAddress\.getByName)\b',
+            'Credentials/storage': r'(?i)\b(?:access_?token|refresh_?token|id_?token|oauth|client_?secret|SharedPreferences|EncryptedSharedPreferences|AndroidKeyStore|AccountManager)\b',
+            'Logging review': r'\b(?:Log\.[vdiew]|LogHelper\.[vdiew]|HttpLoggingInterceptor|printStackTrace|System\.out\.print)\b',
+            'TLS review': r'\b(?:X509TrustManager|HostnameVerifier|TrustManager|SSLSocketFactory|SSLContext|checkServerTrusted|onReceivedSslError|CertificatePinner)\b',
+            'Dynamic loading': r'\b(?:DexClassLoader|PathClassLoader|InMemoryDexClassLoader|System\.loadLibrary|System\.load\s*\(|Runtime\.getRuntime\(\)\.exec|ProcessBuilder)\b',
+            'WebView review': r'\b(?:addJavascriptInterface|setJavaScriptEnabled|setAllowFileAccess|setAllowUniversalAccessFromFileURLs|evaluateJavascript)\b',
+            'Update/install': r'\b(?:PackageInstaller|REQUEST_INSTALL_PACKAGES|ACTION_INSTALL_PACKAGE|DownloadManager|ACTION_VIEW)\b',
+            'Network literals': r'https?://',
+            'Native engine references': r'(?i)\b(?:cronet|j2v8|conscrypt|webpdecoder)\b',
+            'Build supply chain': r'(?i)\b(?:jcenter|jitpack|mavenLocal|allowInsecureProtocol|SNAPSHOT)\b',
+          }
+          rx = {k:re.compile(v) for k,v in patterns.items()}
+          matches = collections.defaultdict(list)
+          counts = collections.Counter()
+          scanned = 0
+          omitted = []
+          for p in paths:
+              if p.suffix.lower() not in {'.java','.kt','.kts','.gradle','.xml','.properties','.pro','.toml','.js','.json','.yml','.yaml','.c','.cpp','.h','.aidl','.sh'}: continue
+              if p.stat().st_size > 2_000_000:
+                  omitted.append(str(p)); continue
+              try: data = p.read_text(encoding='utf-8')
+              except UnicodeError: omitted.append(str(p)); continue
+              scanned += 1
+              for n,line in enumerate(data.splitlines(),1):
+                  for k,pat in rx.items():
+                      if pat.search(line):
+                          matches[k].append(f'{p}:{n}')
+                          counts[k] += 1
+          lines = ['Static source locations only; matches are not findings. No source snippets or secret values included.', f'Tracked text files scanned: {scanned}', f'Skipped oversized/unreadable files: {len(omitted)}', *omitted]
+          for k in patterns:
+              lines += ['', f'[{k}] {counts[k]} matching lines', *matches[k]]
+          (root/'SOURCE-REVIEW.txt').write_text('\n'.join(lines)+'\n')
+          dns = ['DNSJava use locations; review callers and DNSSEC configuration before a 3.x migration.', *matches['DNSJava'], '', 'Other resolver locations:', *matches['DNS/network resolver']]
+          (root/'DNS-REVIEW.txt').write_text('\n'.join(dns)+'\n')
+          artifact_list = Path(os.environ['RUNNER_TEMP'])/'deep-artifacts.tsv'
+          origins = collections.defaultdict(set)
+          names = collections.defaultdict(set)
+          artifacts = []
+          skipped = []
+          def register(label, member, digest):
+              origins[digest].add(label+'!'+member)
+              names[PurePosixPath(member).name].add(label+'!'+member)
+          def inspect_archive(label, p):
+              try:
+                  with zipfile.ZipFile(p) as z:
+                      for m in z.infolist():
+                          if m.filename.lower().endswith('.so'):
+                              with z.open(m) as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+                              register(label,m.filename,digest)
+              except (OSError,zipfile.BadZipFile) as e: skipped.append(label+': '+type(e).__name__)
+          if artifact_list.exists():
+              for line in artifact_list.read_text().splitlines():
+                  coord, path = line.split('\t',1)
+                  p=Path(path)
+                  if not p.is_file(): skipped.append(coord+': missing/non-file'); continue
+                  artifacts.append(f'{file_sha(p)}  {coord}  {p.name}')
+                  if p.suffix.lower() in {'.aar','.jar','.zip'}: inspect_archive(coord,p)
+                  elif p.suffix.lower()=='.so': register(coord,p.name,file_sha(p))
+          for p in paths:
+              if p.suffix.lower()=='.so': register('tracked source',str(p),file_sha(p))
+              elif p.suffix.lower() in {'.aar','.jar'}: inspect_archive('tracked:'+str(p),p)
+          (root/'ARTIFACT-HASHES.txt').write_text('Observed hashes, not independently verified upstream checksums.\n'+'\n'.join(artifacts)+'\n')
+          native = ['Native APK inventory; exact hashes indicate matching bytes only, not trust.', f'Resolved artifact files hashed: {len(artifacts)}', f'Artifact inventory available: {artifact_list.exists()}', *skipped]
+          exact=unmatched=0
+          unique=set()
+          for apk in sorted(root.glob('*.apk')):
+              native.append('\nAPK '+apk.name)
+              with zipfile.ZipFile(apk) as z:
+                  for m in z.infolist():
+                      if not m.filename.lower().endswith('.so'): continue
+                      with z.open(m) as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+                      unique.add((m.filename,digest))
+                      native.append(f'{digest} {m.file_size} {m.filename}')
+                      if origins[digest]:
+                          exact+=1; native.extend('  EXACT: '+x for x in sorted(origins[digest]))
+                      else:
+                          unmatched+=1; native.append('  NO EXACT MATCH (may be stripped, rebuilt, or missing from inventory)')
+                          native.extend('  NAME ONLY: '+x for x in sorted(names[PurePosixPath(m.filename).name]))
+          (root/'NATIVE-PROVENANCE.txt').write_text('\n'.join(native)+'\n')
+          summary = ['DEEP INSPECTION (not a malware verdict)',f'Tracked text files scanned: {scanned}', f'Skipped text files: {len(omitted)}',f'Resolved artifacts hashed: {len(artifacts)}', f'Artifact inventory available: {artifact_list.exists()}', f'Artifact inspection exceptions: {len(skipped)}', f'Unique native path/hash pairs: {len(unique)}', f'APK native entries with exact input hash: {exact}',f'APK native entries without exact input hash: {unmatched}']
+          summary += [f'{k}: {counts[k]} matching lines' for k in patterns]
+          summary += ['', 'DNSJava locations (first 60):', *matches['DNSJava'][:60], '', 'Native filenames:', *sorted({PurePosixPath(n).name for n,h in unique})]
+          (root/'DEEP-RESULT.txt').write_text('\n'.join(summary)+'\n')
+          PY
+
+      - name: Local JVM HTTP compatibility smoke test
+        id: smoke
+        if: steps.policy.outcome == 'success' && steps.artifacts.outcome == 'success' && steps.deep.outcome == 'success'
+        continue-on-error: true
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          root=Path('review')
+          temp=Path(os.environ['RUNNER_TEMP'])
+          wanted={'com.squareup.okhttp3:okhttp:4.12.0','com.squareup.okio:okio-jvm:3.4.0','org.jetbrains.kotlin:kotlin-stdlib:1.8.22'}
+          jars={}
+          for line in (temp/'deep-artifacts.tsv').read_text().splitlines():
+              coord,path=line.split('\t',1)
+              if coord in wanted and Path(path).suffix=='.jar': jars[coord]=path
+          report=root/'HTTP-SMOKE.txt'
+          if set(jars)!=wanted:
+              report.write_text('INCOMPLETE: required JVM jars not found: '+str(sorted(wanted-set(jars)))+'\n')
+              raise SystemExit(1)
+          cp=os.pathsep.join(jars.values())
+          src=temp/'HardeningHttpSmoke.java'
+          src.write_text('''import com.sun.net.httpserver.HttpServer;
+          import java.net.InetSocketAddress;
+          import java.nio.charset.StandardCharsets;
+          import java.util.concurrent.TimeUnit;
+          import okhttp3.*;
+          public class HardeningHttpSmoke {
+            public static void main(String[] args) throws Exception {
+              HttpServer server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+              server.createContext("/", x -> {
+                byte[] b="hardening-smoke-ok".getBytes(StandardCharsets.UTF_8);
+                x.sendResponseHeaders(200,b.length);
+                try(var out=x.getResponseBody()){out.write(b);}
+              });
+              server.start();
+              OkHttpClient client=new OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).callTimeout(10,TimeUnit.SECONDS).build();
+              try {
+                Request req=new Request.Builder().url("http://127.0.0.1:"+server.getAddress().getPort()+"/").build();
+                try(Response r=client.newCall(req).execute()) {
+                  if(r.code()!=200 || r.body()==null || !"hardening-smoke-ok".equals(r.body().string())) throw new AssertionError("unexpected response");
+                }
+                System.out.println("PASS: local HTTP request and response body using resolved JVM jars");
+              } finally {server.stop(0);client.connectionPool().evictAll();client.dispatcher().executorService().shutdownNow();}
+            }
+          }
+          ''')
+          with report.open('w') as f:
+              f.write('JVM loopback only; does not test Android, TLS, DNS-over-HTTPS, playback or Google accounts.\n'); f.flush()
+              for cmd in [['javac','--add-modules','jdk.httpserver','-cp',cp,str(src)],['java','--add-modules','jdk.httpserver','-cp',str(temp)+os.pathsep+cp,'HardeningHttpSmoke']]:
+                  try: r=subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT,timeout=45)
+                  except subprocess.TimeoutExpired: f.write('FAIL: timeout\n'); raise SystemExit(1)
+                  if r.returncode: f.write('FAIL: exit '+str(r.returncode)+'\n'); raise SystemExit(1)
+          PY
+
+      - name: Create concise result even on failure
+        if: always()
+        env:
+          CANDIDATE: ${{ matrix.candidate }}
+          MIGRATION: ${{ steps.migration.outcome }}
+          RESOLVE: ${{ steps.resolve.outcome }}
+          VERSIONS: ${{ steps.versions.outcome }}
+          COMPILE: ${{ steps.compile.outcome }}
+          AUDIT: ${{ steps.audit.outcome }}
+          POLICY: ${{ steps.policy.outcome }}
+          ARTIFACTS: ${{ steps.artifacts.outcome }}
+          DEEP: ${{ steps.deep.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+        run: |
+          mkdir -p review
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          root = Path('review')
+          lines = ['SMARTTUBE EXPERIMENTAL HARDENING RESULT']
+          for key in ['CANDIDATE','MIGRATION','RESOLVE','VERSIONS','COMPILE','AUDIT','POLICY','ARTIFACTS','DEEP','SMOKE']:
+              lines.append(key + ': ' + os.environ.get(key, 'unknown'))
+          for name in ['source-commit.txt','workflow-commit.txt','MIGRATION.txt','COMPILER.txt','VERSION-CHECK.txt','OSV-REPORT.txt','DEEP-RESULT.txt','HTTP-SMOKE.txt']:
+              p = root/name
+              if p.exists():
+                  lines += ['', name, p.read_text()]
+          for name in ['migration.log','resolve.log','build.log']:
+              p = root/name
+              if p.exists():
+                  matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'AssertionError|Traceback|Unexpected R8/D8 version|REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
+                  if name == 'build.log':
+                      task = '(before first task header)'
+                      selected = []
+                      for line in p.read_text(errors='replace').splitlines():
+                          if line.startswith('> Task '):
+                              task = line
+                          if re.search(r'REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I):
+                              entry = task + '\n' + line
+                              if entry not in selected:
+                                  selected.append(entry)
+                      matches = selected if len(selected) <= 55 else selected[:25] + ['... omitted; full build.log in report artifact ...'] + selected[-30:]
+                  lines += ['', name + ' (selected messages)', '\n'.join(matches[:60]) or 'No matching messages']
+          lines += ['', 'Experimental unsigned build only. Not approved for installation. Compiler and source migration are experimental; runtime testing remains necessary.']
+          report = '\n'.join(lines) + '\n'
+          (root/'RESULT.txt').write_text(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('## Candidate result\n\n```text\n' + report + '```\n')
+          print(report)
+          PY
+
+      - name: Upload small reports even on failure
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Deep-Review-${{ matrix.candidate }}
+          path: |
+            review/*.txt
+            review/*.patch
+            review/*.log
+          if-no-files-found: error
+          retention-days: 30
