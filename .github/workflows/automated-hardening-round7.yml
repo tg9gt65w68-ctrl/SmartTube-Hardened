@@ -498,21 +498,51 @@ jobs:
         continue-on-error: true
         run: |
           cat > "$RUNNER_TEMP/artifact-inventory.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.component.ModuleComponentIdentifier
           gradle.projectsEvaluated {
               def p = gradle.rootProject.project(':smarttubetv')
               p.tasks.register('deepArtifactInventory') {
                   doLast {
                       def c = p.configurations.getByName('stfdroidReleaseRuntimeClasspath')
-                      def rows = c.resolvedConfiguration.resolvedArtifacts.collect { a ->
-                          [a.moduleVersion.id.toString(), a.file.absolutePath].join('\t')
+                      def view = c.incoming.artifactView {
+                          componentFilter { id -> id instanceof ModuleComponentIdentifier }
+                          lenient(false)
+                      }
+                      def rows = view.artifacts.artifacts.collect { a ->
+                          def id = a.id.componentIdentifier
+                          if (!(id instanceof ModuleComponentIdentifier)) {
+                              throw new GradleException('Unexpected non-module artifact: ' + id)
+                          }
+                          if (!a.file.isFile()) {
+                              throw new GradleException('Expected external artifact file: ' + a.file)
+                          }
+                          ["${id.group}:${id.module}:${id.version}".toString(), a.file.absolutePath].join('\t')
                       }.unique().sort()
+                      if (rows.isEmpty()) throw new GradleException('No external artifact files resolved')
                       new File(System.getenv('RUNNER_TEMP'), 'deep-artifacts.tsv').text = rows.join('\n') + '\n'
+                      println('External artifact files inventoried: ' + rows.size())
                   }
               }
           }
           GRADLE
+          rm -f "$RUNNER_TEMP/deep-artifacts.tsv"
           ./gradlew -I "$RUNNER_TEMP/artifact-inventory.gradle" :smarttubetv:deepArtifactInventory --offline --no-daemon --console=plain > review/artifact-inventory.log 2>&1
           test -s "$RUNNER_TEMP/deep-artifacts.tsv"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root=Path('review')
+          expected=set((root/'RUNTIME-VERSIONS.txt').read_text().splitlines())
+          rows=[line.split('\t',1) for line in (Path(os.environ['RUNNER_TEMP'])/'deep-artifacts.tsv').read_text().splitlines()]
+          observed={coord for coord,path in rows}
+          assert observed <= expected, 'Artifact coordinates absent from resolved runtime graph: '+str(sorted(observed-expected))
+          missing=sorted(expected-observed)
+          lines=['External Maven artifact coverage (local projects and file dependencies excluded).',
+                 f'Runtime Maven coordinates: {len(expected)}', f'Coordinates with artifact files: {len(observed)}',
+                 f'External artifact files: {len(rows)}', f'Coordinates without selected artifact files: {len(missing)}',
+                 'Some coordinates may be metadata-only; unrepresented coordinates require review.', *missing]
+          (root/'ARTIFACT-COVERAGE.txt').write_text('\n'.join(lines)+'\n')
+          PY
 
       - name: Deep source and native inspection
         id: deep
@@ -691,11 +721,11 @@ jobs:
           lines = ['SMARTTUBE EXPERIMENTAL HARDENING RESULT']
           for key in ['CANDIDATE','MIGRATION','RESOLVE','VERSIONS','COMPILE','AUDIT','POLICY','ARTIFACTS','DEEP','SMOKE']:
               lines.append(key + ': ' + os.environ.get(key, 'unknown'))
-          for name in ['source-commit.txt','workflow-commit.txt','MIGRATION.txt','COMPILER.txt','VERSION-CHECK.txt','OSV-REPORT.txt','DEEP-RESULT.txt','HTTP-SMOKE.txt']:
+          for name in ['source-commit.txt','workflow-commit.txt','MIGRATION.txt','COMPILER.txt','VERSION-CHECK.txt','OSV-REPORT.txt','DEEP-RESULT.txt','ARTIFACT-COVERAGE.txt','HTTP-SMOKE.txt']:
               p = root/name
               if p.exists():
                   lines += ['', name, p.read_text()]
-          for name in ['migration.log','resolve.log','build.log']:
+          for name in ['migration.log','resolve.log','build.log','artifact-inventory.log']:
               p = root/name
               if p.exists():
                   matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'AssertionError|Traceback|Unexpected R8/D8 version|REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
