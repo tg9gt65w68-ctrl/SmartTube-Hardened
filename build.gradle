@@ -68,3 +68,19 @@ allprojects {
         // }
     }
 }
+
+// SmartTube Hardened v0.2
+// Image decoder security upgrade
+
+allprojects {
+    configurations.configureEach {
+        resolutionStrategy {
+            force 'com.github.bumptech.glide:glide:4.16.0'
+            force 'com.github.bumptech.glide:annotations:4.16.0'
+            force 'com.github.bumptech.glide:compiler:4.16.0'
+            force 'com.github.bumptech.glide:gifdecoder:4.16.0'
+            force 'com.github.bumptech.glide:disklrucache:4.16.0'
+            force 'com.github.zjupure:webpdecoder:2.7.4.16.0'
+        }
+    }
+}
