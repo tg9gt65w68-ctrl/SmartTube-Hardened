@@ -83,4 +83,18 @@ allprojects {
             force 'com.github.zjupure:webpdecoder:2.7.4.16.0'
         }
     }
+    // SmartTube Hardened v0.3
+// Experimental data parser security upgrades
+
+allprojects {
+    configurations.configureEach {
+        resolutionStrategy {
+            force 'com.google.protobuf:protobuf-javalite:3.25.8'
+            force 'com.google.code.gson:gson:2.10.1'
+            force 'net.minidev:json-smart:2.5.2'
+            force 'net.minidev:accessors-smart:2.5.2'
+        }
+    }
+}
+
 }
