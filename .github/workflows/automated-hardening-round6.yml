@@ -241,7 +241,7 @@ jobs:
                           throw new GradleException('Unexpected R8/D8 version: ' + version)
                       }
                       def candidate = new File(gradle.rootProject.projectDir, 'review/candidate.txt').text.trim()
-                      if (candidate in ('v044-http412', 'v044-http411')) {
+                      if (['v044-http412', 'v044-http411'].contains(candidate)) {
                           def modules = [':sharedutils', ':youtubeapi']
                           modules.each { module ->
                               def kp = gradle.rootProject.project(module)
