@@ -1445,9 +1445,17 @@ jobs:
           a install "$t/probe.apk"
           for phase in write read; do
             a shell am force-stop com.example.hardeningprobe
-            timeout 120 "$adb" -s emulator-5554 shell am instrument -w -e phase "$phase" com.example.hardeningprobe/com.liskovsoft.sharedutils.prefs.CredentialProbe | tee "$t/$phase.txt"
-            grep -q 'PASS_CREDENTIAL_PROBE' "$t/$phase.txt"
-            grep -q 'INSTRUMENTATION_CODE: -1' "$t/$phase.txt"
+            echo "START: credential probe $phase phase (raw instrumentation output)" >> "$report"
+            phase_log="$PWD/review/credential-probe-$phase.log"
+            # Raw mode is required: pretty mode suppresses the numeric result when stream is set.
+            if ! timeout 120 "$adb" -s emulator-5554 shell am instrument -w -r -e phase "$phase" com.example.hardeningprobe/com.liskovsoft.sharedutils.prefs.CredentialProbe | tr -d '\r' | tee "$phase_log"; then
+              echo "FAIL: $phase instrumentation command or output capture failed" >> "$report"
+              exit 1
+            fi
+            if ! grep -Fxq 'PASS_CREDENTIAL_PROBE' "$phase_log" || ! grep -Fxq 'INSTRUMENTATION_CODE: -1' "$phase_log" || grep -Eq 'FAIL_CREDENTIAL_PROBE|INSTRUMENTATION_FAILED|INSTRUMENTATION_ABORTED' "$phase_log" || [ "$(grep -c '^INSTRUMENTATION_CODE:' "$phase_log")" -ne 1 ]; then
+              echo "FAIL: $phase instrumentation did not return an unambiguous success marker and result code" >> "$report"
+              exit 1
+            fi
             echo "PASS: exact-source Android Keystore helper $phase phase" >> "$report"
           done
           echo 'PASS: synthetic round trip, randomized envelope, plaintext cleanup, ciphertext tamper and slot substitution rejection, persistence after process restart, clearing' >> "$report"
@@ -1489,13 +1497,19 @@ jobs:
               p = root/name
               if p.exists():
                   lines += ['', name, p.read_text()]
-          for name in ['cronet-hardening.log','dns-hardening.log','migration.log','credential-hardening.log','resolve.log','build.log','artifact-inventory.log']:
+          for name in ['cronet-hardening.log','dns-hardening.log','migration.log','credential-hardening.log','resolve.log','build.log','artifact-inventory.log','android-smoke.log','credential-probe-write.log','credential-probe-read.log']:
               p = root/name
               if p.exists():
                   matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'AssertionError|Traceback|Removed legacy DNSJava dependency|DNSJava dependency unexpectedly requested|Unexpected R8/D8 version|REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
                   if name in ('cronet-hardening.log','dns-hardening.log'):
                       raw = p.read_text(errors='replace').splitlines()
                       matches = raw if len(raw) <= 100 else raw[:40] + ['... omitted; full dns-hardening.log in artifact ...'] + raw[-60:]
+                  if name == 'android-smoke.log':
+                      raw = p.read_text(errors='replace').splitlines()
+                      matches = [line for line in raw if re.search(r'PASS_CREDENTIAL_PROBE|FAIL_CREDENTIAL_PROBE|INSTRUMENTATION_|Status:|^Activity:|^Success$|error:|Exception|Error while|^FAIL|^Error|^adb:', line, re.I)]
+                      matches = matches[-25:] + ['--- Final log lines ---'] + raw[-20:]
+                  if name.startswith('credential-probe-'):
+                      matches = p.read_text(errors='replace').splitlines()[-40:]
                   if name == 'build.log':
                       task = '(before first task header)'
                       selected = []
