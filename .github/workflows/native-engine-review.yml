@@ -1,0 +1,114 @@
+name: SmartTube Native Engine Review
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout pinned baseline
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          submodules: recursive
+          persist-credentials: false
+      - name: Export engine integration and build configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, hashlib, subprocess
+          from pathlib import Path
+          out = Path('native-engine-review')
+          out.mkdir(exist_ok=True)
+          repos = {'.':'2cd908706992e3c276a46578c06e7eeeacfaa47a',
+                   'MediaServiceCore':'ea0e04ad45427eff455eb1f2eb1323c697be4e6a',
+                   'SharedModules':'3ba376dd50714984705314680d9a28a24c06a96d',
+                   'MediaServiceCore/SharedModules':'3ba376dd50714984705314680d9a28a24c06a96d'}
+          def git(repo, *args):
+              return subprocess.check_output(['git', '-C', repo, *args])
+          revisions = []
+          for repo, expected in repos.items():
+              actual = git(repo, 'rev-parse', 'HEAD').decode().strip()
+              revisions.append(f'{repo}: {actual}')
+              if actual != expected:
+                  raise SystemExit(f'Unexpected revision: {repo}: {actual}')
+          (out/'REVISIONS.txt').write_text('\n'.join(revisions)+'\n')
+          names = {'CronetEngineWrapper','CronetManager','ExoMediaSourceFactory','DebugInfoManager',
+                   'ErrorFixerController','PlayerTweaksData','AppDialogUtil','Utils','OkHttpCommons',
+                   'OkHttpManager','RetrofitOkHttpHelper','ConnectionErrors','FormatInfoWrapper',
+                   'V8Runtime','JSInterpret','ClientPlaybackNonceExtractor','PoTokenV8','TvPoTokenProvider',
+                   'LibraryLoader','V8','V8DebugServer','WebViewUtil','WebBrowserFragment',
+                   'RemoteControlReceiver','VideoContentProvider','SearchableActivity','DialServer',
+                   'MainApplication','AppDownloader','AppVersionChecker'}
+          references = re.compile(r'\b(?:Cronet\w*|cronet\w*|J2V8|j2v8|V8Runtime|V8ScriptExecutionException|JSInterpret|PoTokenV8|Conscrypt|conscrypt|WebpDecoder|WebpDrawable|webpdecoder)\b')
+          found, selected, calls, skipped, binaries = set(), [], [], [], []
+          def digest_file(p):
+              h = hashlib.sha256()
+              with p.open('rb') as f:
+                  for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
+              return h.hexdigest()
+          # The nested SharedModules checkout is identical; include it in the binary
+          # inventory but export its text only once. No untracked files or device data.
+          for repo in repos:
+              for raw in sorted(set(git(repo,'ls-files','-z').split(b'\0'))):
+                  if not raw: continue
+                  rel = os.fsdecode(raw); p = Path(repo)/rel
+                  if not p.is_file() or p.is_symlink(): continue
+                  label = ('app' if repo=='.' else repo)+'/'+rel
+                  if p.suffix.lower() in {'.so','.aar','.jar'}:
+                      binaries.append(f'{digest_file(p)}\t{p.stat().st_size}\t{label}')
+                      continue
+                  if repo=='MediaServiceCore/SharedModules': continue
+                  parts = Path(rel).parts
+                  if any(x.lower() in {'test','androidtest','demos','testutils','testutils_robolectric','testfixtures','samples','build'} for x in parts): continue
+                  build = p.suffix in {'.gradle','.kts'} and (p.name.endswith('.gradle.kts') or p.suffix=='.gradle')
+                  manifest = p.name=='AndroidManifest.xml'
+                  production = p.suffix in {'.java','.kt'} and '/src/main/' in '/'+rel
+                  rules = p.name in {'proguard-rules.pro','consumer-rules.pro'}
+                  if not (build or manifest or production or rules): continue
+                  if p.stat().st_size>512000:
+                      skipped.append(label+' (oversize)'); continue
+                  data = git(repo,'show','HEAD:'+rel)
+                  text = data.decode('utf-8',errors='replace')
+                  hits = []
+                  if production:
+                      for num,line in enumerate(text.splitlines(),1):
+                          hit=references.search(line)
+                          if hit: hits.append(f'{label}:{num}: {hit.group()}')
+                      calls.extend(hits)
+                  # Keep full build files and manifests, not only matching lines.
+                  # Do not export the entire vendored V8 Java binding tree.
+                  vendored = '/com/eclipsesource/v8/' in '/'+rel
+                  take = build or manifest or rules or (production and (p.stem in names or (bool(hits) and not vendored)))
+                  if not take: continue
+                  if production: found.add(p.stem)
+                  dest = out/'source'/(label+'.txt')
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  dest.write_bytes(data)
+                  selected.append(f'{hashlib.sha256(data).hexdigest()}\t{len(data)}\t{label}')
+          (out/'ENGINE-CALLERS.txt').write_text('\n'.join(calls)+'\n')
+          (out/'TRACKED-BINARY-HASHES.tsv').write_text('sha256\tbytes\tpath\n'+'\n'.join(binaries)+'\n')
+          (out/'SOURCE-INDEX.tsv').write_text('sha256\tbytes\tpath\n'+'\n'.join(selected)+'\n')
+          essential={'CronetEngineWrapper','CronetManager','ExoMediaSourceFactory','V8Runtime','JSInterpret'}
+          missing=sorted(essential-found)
+          report=['Pinned baseline source and tracked binary fingerprints only; Round 10 patches are separate.',
+                  'No build, dependency resolution, binary execution or device data collected.',
+                  f'Full source/configuration files: {len(selected)}',f'Engine reference lines: {len(calls)}',
+                  f'Tracked binary records: {len(binaries)}',f'Skipped oversized files: {len(skipped)}',
+                  'Missing named essential files: '+(', '.join(missing) or 'none'),
+                  'Other named source files not located: '+(', '.join(sorted(names-found-essential)) or 'none'),*skipped]
+          (out/'RESULT.txt').write_text('\n'.join(report)+'\n')
+          print('\n'.join(report))
+          if missing: raise SystemExit('Essential engine files not located; inspect partial report')
+          PY
+      - name: Upload native engine review
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Native-Engine-Review
+          path: native-engine-review/
+          if-no-files-found: error
+          retention-days: 14
