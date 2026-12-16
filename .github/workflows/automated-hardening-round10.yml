@@ -1,4 +1,4 @@
-name: SmartTube Hardening Lab - Round 10 Encrypted DNS (fixed)
+name: SmartTube Hardening Lab - Round 10 Encrypted DNS (revision 3)
 
 'on':
   workflow_dispatch:
@@ -569,12 +569,24 @@ jobs:
                       lines.append(f'{p}: no literal DNSJava reference; Gradle dependency identity guard still applies')
                   for entry in lines[-max(1,len(matches)):]:
                       print(entry, flush=True)
+              # Keep existing shrinker configuration byte-for-byte intact. A keep rule
+              # cannot introduce a dependency; runtime graph verification is authoritative.
+              # Record the exact lines for later cleanup, without assuming rule syntax.
               p=base/'appupdatechecker2/proguard-rules.pro'
-              s=p.read_text(); new,count=re.subn(r'(?m)^.*org\.xbill\.DNS[^\n]*$','',s)
-              # The pinned rule is a single-line keep directive; do not leave a dangling block.
-              assert count==1 and new.count('{')==new.count('}'), f'Unexpected DNSJava keep rule: {p}'
-              p.write_text(new)
-              lines.append(f'{p}: remove obsolete DNSJava keep rule')
+              if p.is_file():
+                  matches=[(i,line.strip()) for i,line in enumerate(p.read_text().splitlines(),1)
+                           if re.search(r'org\.xbill|dnsjava',line,re.I)]
+                  entry=f'{p}: preserved unchanged; {len(matches)} DNS-related lines'
+                  lines.append(entry)
+                  print(entry, flush=True)
+                  for i,line in matches:
+                      entry=f'{p}:{i}: preserved rule/reference: {line}'
+                      lines.append(entry)
+                      print(entry, flush=True)
+              else:
+                  entry=f'{p}: no file present; no shrinker edit attempted'
+                  lines.append(entry)
+                  print(entry, flush=True)
           # Remove the dependency by Gradle identity, irrespective of declaration syntax.
           # Register before subproject evaluation; also reject transitive reintroduction.
           gradle_guard = """
@@ -1269,6 +1281,9 @@ jobs:
               p = root/name
               if p.exists():
                   matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'AssertionError|Traceback|Removed legacy DNSJava dependency|DNSJava dependency unexpectedly requested|Unexpected R8/D8 version|REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
+                  if name == 'dns-hardening.log':
+                      raw = p.read_text(errors='replace').splitlines()
+                      matches = raw if len(raw) <= 100 else raw[:40] + ['... omitted; full dns-hardening.log in artifact ...'] + raw[-60:]
                   if name == 'build.log':
                       task = '(before first task header)'
                       selected = []
@@ -1280,7 +1295,7 @@ jobs:
                               if entry not in selected:
                                   selected.append(entry)
                       matches = selected if len(selected) <= 55 else selected[:25] + ['... omitted; full build.log in report artifact ...'] + selected[-30:]
-                  lines += ['', name + ' (selected messages)', '\n'.join(matches[:60]) or 'No matching messages']
+                  lines += ['', name + ' (selected messages)', '\n'.join(matches if name == 'dns-hardening.log' else matches[:60]) or 'No matching messages']
           lines += ['', 'Experimental unsigned build only. Not approved for installation. Compiler and source migration are experimental; runtime testing remains necessary.']
           report = '\n'.join(lines) + '\n'
           (root/'RESULT.txt').write_text(report)
