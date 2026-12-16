@@ -1,4 +1,4 @@
-name: SmartTube Hardening Lab - Round 10 Encrypted DNS
+name: SmartTube Hardening Lab - Round 10 Encrypted DNS (fixed)
 
 'on':
   workflow_dispatch:
@@ -533,6 +533,13 @@ jobs:
           print('\n'.join(lines))
           PY
 
+      - name: Record source revisions before DNS changes
+        run: |
+          mkdir -p review
+          git rev-parse HEAD > review/source-commit.txt
+          printf '%s\n' "$GITHUB_SHA" > review/workflow-commit.txt
+          git submodule status --recursive > review/submodules.txt
+
       - name: Replace legacy DNSJava resolvers with HTTPS DNS
         id: dnsfix
         run: |
@@ -553,19 +560,48 @@ jobs:
                   p.write_text(content)
                   lines.append(f'{p}: replace direct DNSJava queries with HTTPS resolver')
               for module in ['sharedutils','appupdatechecker2']:
-                  p=base/module/'build.gradle'; s=p.read_text()
-                  # Remove only the single legacy declaration, not unrelated Gradle settings.
-                  pattern=r'(?m)^[ \t]*(?:implementation|api|compile|runtimeOnly|compileOnly)\s*(?:\(\s*)?["\']dnsjava:dnsjava:2\.1\.9["\'][ \t]*\)?[ \t]*(?://[^\n]*)?$'
-                  new,count=re.subn(pattern,'',s)
-                  assert count==1, f'Expected exactly one DNSJava dependency declaration in {p}; found {count}'
-                  p.write_text(new)
-                  lines.append(f'{p}: remove DNSJava declaration')
+                  p=base/module/'build.gradle'
+                  # Preserve the pinned Gradle file; log its actual DNSJava notation.
+                  matches=[(i,line.strip()) for i,line in enumerate(p.read_text().splitlines(),1) if re.search(r'dnsjava',line,re.I)]
+                  for i,line in matches:
+                      lines.append(f'{p}:{i}: original declaration/reference: {line}')
+                  if not matches:
+                      lines.append(f'{p}: no literal DNSJava reference; Gradle dependency identity guard still applies')
+                  for entry in lines[-max(1,len(matches)):]:
+                      print(entry, flush=True)
               p=base/'appupdatechecker2/proguard-rules.pro'
               s=p.read_text(); new,count=re.subn(r'(?m)^.*org\.xbill\.DNS[^\n]*$','',s)
               # The pinned rule is a single-line keep directive; do not leave a dangling block.
               assert count==1 and new.count('{')==new.count('}'), f'Unexpected DNSJava keep rule: {p}'
               p.write_text(new)
               lines.append(f'{p}: remove obsolete DNSJava keep rule')
+          # Remove the dependency by Gradle identity, irrespective of declaration syntax.
+          # Register before subproject evaluation; also reject transitive reintroduction.
+          gradle_guard = """
+          // Round 10: remove legacy DNSJava dependency by module identity.
+          allprojects { prj ->
+              prj.configurations.configureEach { cfg ->
+                  cfg.withDependencies { deps ->
+                      def obsolete = deps.findAll { dep ->
+                          dep.name == 'dnsjava' && (dep.group in ['dnsjava', 'org.dnsjava'])
+                      }
+                      obsolete.each { dep ->
+                          println("Removed legacy DNSJava dependency: ${prj.path}:${cfg.name} ${dep.group}:${dep.name}:${dep.version}")
+                          deps.remove(dep)
+                      }
+                  }
+                  cfg.resolutionStrategy.eachDependency { details ->
+                      if (details.requested.name == 'dnsjava' && (details.requested.group in ['dnsjava', 'org.dnsjava'])) {
+                          throw new GradleException('DNSJava dependency unexpectedly requested: ' + details.requested)
+                      }
+                  }
+              }
+          }
+          """
+          build=Path('build.gradle')
+          build.write_text(build.read_text()+'\n'+gradle_guard+'\n')
+          lines.append('Root build.gradle: remove declared DNSJava module by Gradle identity; reject any surviving direct or transitive request.')
+          known_gradle={base/module/'build.gradle' for base in [Path('SharedModules'),Path('MediaServiceCore/SharedModules')] for module in ['sharedutils','appupdatechecker2']}
           remaining=[]
           for raw in subprocess.check_output(['git','ls-files','--recurse-submodules','-z']).split(b'\0'):
               if not raw: continue
@@ -573,8 +609,10 @@ jobs:
               if p.suffix not in {'.java','.kt','.gradle','.kts'} or not p.is_file(): continue
               for i,line in enumerate(p.read_text(errors='replace').splitlines(),1):
                   if re.search(r'org\.xbill\.DNS|dnsjava:dnsjava',line) and not line.lstrip().startswith(('//','*')):
+                      if p in known_gradle and 'org.xbill.DNS' not in line:
+                          continue  # Original declaration is logged and neutralized by the identity guard.
                       remaining.append(f'{p}:{i}: {line.strip()}')
-          lines += ['Explicit Google and Cloudflare DNS modes use HTTPS; no explicit system DNS fallback.', 'IPv4 and IPv6 results preserved for public DNS; legacy download API returns IPv4 only.', 'Other system DNS modes remain unchanged. Public resolver receives queried hostnames; DoH is not local DNSSEC validation.', 'Remaining active DNSJava references: '+str(len(remaining))]+remaining
+          lines += ['Explicit Google and Cloudflare DNS modes use HTTPS; no explicit system DNS fallback.', 'IPv4 and IPv6 results preserved for public DNS; legacy download API returns IPv4 only.', 'Other system DNS modes remain unchanged. Public resolver receives queried hostnames; DoH is not local DNSSEC validation.', 'Original dependency declarations retained in pinned Gradle files but disabled by the root dependency guard. Absence must be confirmed by resolved graph.', 'Unexpected DNSJava source or declaration references: '+str(len(remaining))]+remaining
           (root/'DNS-HARDENING.txt').write_text('\n'.join(lines)+'\n')
           print('\n'.join(lines))
           assert not remaining, 'Unexpected DNSJava source or dependency reference'
@@ -838,8 +876,9 @@ jobs:
           PY
 
       - name: Query known runtime advisories
-        if: always()
+        if: always() && steps.resolve.outcome == 'success' && steps.versions.outcome == 'success'
         id: osv
+        continue-on-error: true
         run: |
           mkdir -p review
           python3 - <<'PY'
@@ -874,6 +913,8 @@ jobs:
           out.append('Excludes local source modules, native binary internals, build classpath and unlisted vulnerabilities.')
           (root/'OSV-REPORT.txt').write_text('\n'.join(out) + '\n')
           print('\n'.join(out))
+          if (root/'OSV-STATUS.txt').read_text().strip() != 'COMPLETE':
+              raise SystemExit(1)
           PY
 
       - name: Inventory resolved artifact files (offline)
@@ -1216,6 +1257,8 @@ jobs:
           from pathlib import Path
           root = Path('review')
           lines = ['SMARTTUBE EXPERIMENTAL HARDENING RESULT']
+          if os.environ.get('OSV') == 'skipped':
+              (root/'OSV-STATUS.txt').write_text('NOT RUN: runtime resolution or version verification did not complete\n')
           for key in ['CANDIDATE','DNSFIX','DNSSMOKE','OSV','CREDENTIALFIX','SOURCEFIX','NATIVECHAIN','MIGRATION','RESOLVE','VERSIONS','COMPILE','AUDIT','POLICY','ARTIFACTS','DEEP','SMOKE']:
               lines.append(key + ': ' + os.environ.get(key, 'unknown'))
           for name in ['source-commit.txt','workflow-commit.txt','MIGRATION.txt','COMPILER.txt','VERSION-CHECK.txt','OSV-REPORT.txt','OSV-STATUS.txt','DNS-HARDENING.txt','DNS-SMOKE.txt','DEEP-RESULT.txt','ARTIFACT-COVERAGE.txt','HTTP-SMOKE.txt','SOURCE-HARDENING.txt','CREDENTIAL-HARDENING.txt','BACKUP-MANIFEST-CHECK.txt','NATIVE-CHAIN-SUMMARY.txt','FOCUSED-SOURCE-INDEX.txt']:
@@ -1225,7 +1268,7 @@ jobs:
           for name in ['dns-hardening.log','migration.log','credential-hardening.log','resolve.log','build.log','artifact-inventory.log']:
               p = root/name
               if p.exists():
-                  matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'AssertionError|Traceback|Unexpected R8/D8 version|REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
+                  matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'AssertionError|Traceback|Removed legacy DNSJava dependency|DNSJava dependency unexpectedly requested|Unexpected R8/D8 version|REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
                   if name == 'build.log':
                       task = '(before first task header)'
                       selected = []
