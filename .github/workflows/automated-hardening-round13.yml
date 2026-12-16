@@ -1465,11 +1465,11 @@ jobs:
           # Same-signature instrumentation of the actual built SmartTube APK, not a copy of its classes.
           integration="$PWD/review/APP-INTEGRATION.txt"
           echo 'Actual installed x86 APK, same disposable signature; synthetic credentials and loopback TLS only.' > "$integration"
-          mkdir -p "$t/integration-classes" "$t/integration-dex" "$t/integration-assets"
+          mkdir -p "$t/integration-classes" "$t/integration-dex" "$t/integration-assets" "$t/integration-manifest"
           openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=Hardening CI loopback only' -addext 'subjectAltName=IP:127.0.0.1' -keyout "$t/loopback-key.pem" -out "$t/loopback-cert.pem"
           openssl pkcs8 -topk8 -nocrypt -in "$t/loopback-key.pem" -outform DER -out "$t/integration-assets/key.der"
           openssl x509 -in "$t/loopback-cert.pem" -outform DER -out "$t/integration-assets/cert.der"
-          cat > "$t/IntegrationManifest.xml" <<'XML'
+          cat > "$t/integration-manifest/AndroidManifest.xml" <<'XML'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.hardeningintegration">
             <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="30"/>
             <application android:label="Disposable app integration test" android:allowBackup="false"/>
@@ -1629,10 +1629,26 @@ jobs:
           javac --release 8 -cp "$androidjar" -d "$t/integration-classes" "$t/AppProbe.java"
           mapfile -t integration_classes < <(find "$t/integration-classes" -name '*.class')
           "$bt/d8" --min-api 23 --lib "$androidjar" --output "$t/integration-dex" "${integration_classes[@]}"
-          "$bt/aapt" package -f -M "$t/IntegrationManifest.xml" -I "$androidjar" -A "$t/integration-assets" -F "$t/integration-unsigned.apk"
+          echo 'START: package actual APK integration harness' >> "$integration"
+          test -s "$t/integration-manifest/AndroidManifest.xml"
+          "$bt/aapt" package -f -M "$t/integration-manifest/AndroidManifest.xml" -I "$androidjar" -A "$t/integration-assets" -F "$t/integration-unsigned.apk"
           (cd "$t/integration-dex"; zip -q "$t/integration-unsigned.apk" classes.dex)
+          python3 - "$t/integration-unsigned.apk" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              required = {'AndroidManifest.xml', 'classes.dex', 'assets/cert.der', 'assets/key.der'}
+              missing = required.difference(z.namelist())
+              if missing:
+                  raise SystemExit('ERROR: integration APK missing entries: ' + ', '.join(sorted(missing)))
+              if any(z.getinfo(n).file_size == 0 for n in required):
+                  raise SystemExit('ERROR: empty required integration APK entry')
+          PY
+          "$bt/aapt" dump xmltree "$t/integration-unsigned.apk" AndroidManifest.xml > "$PWD/review/INTEGRATION-MANIFEST.txt"
+          echo 'PASS: integration APK contains manifest, DEX and TLS test assets' >> "$integration"
           sign "$t/integration-unsigned.apk" "$t/integration.apk"
+          echo 'PASS: integration APK signed and verified' >> "$integration"
           a install "$t/integration.apk"
+          echo 'PASS: integration APK installed' >> "$integration"
           failed=0
           for phase in credentials javascript tls; do
             # Each phase starts from empty app data. Never use a user's real account or credentials.
