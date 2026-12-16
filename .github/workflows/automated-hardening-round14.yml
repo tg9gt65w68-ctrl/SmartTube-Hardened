@@ -1,0 +1,195 @@
+name: SmartTube Hardening Lab - Round 14 independent repository comparison
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  provenance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Retrieve exact successful Round 13 evidence
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_WORKFLOW_COMMIT: defc1f9b8dbaa1d24df24da12fb56ef7467d1d17
+          BASE_SOURCE_COMMIT: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+        run: |
+          set -euo pipefail
+          mkdir -p review "$RUNNER_TEMP/round13-evidence"
+          exec > >(tee review/evidence.log) 2>&1
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow automated-hardening-round13.yml --commit "$BASE_WORKFLOW_COMMIT" --status success --limit 10 --json databaseId,headSha,conclusion > "$RUNNER_TEMP/round13-runs.json"
+          run_id=$(python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          runs=json.loads((Path(os.environ['RUNNER_TEMP'])/'round13-runs.json').read_text())
+          eligible=[r for r in runs if r['headSha']==os.environ['BASE_WORKFLOW_COMMIT'] and r['conclusion']=='success']
+          assert eligible, 'No completed successful Round 13 run found at exact workflow commit'
+          print(eligible[0]['databaseId'])
+          PY
+          )
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name Round13-Review-v044-http412 --dir "$RUNNER_TEMP/round13-evidence"
+          python3 - "$run_id" <<'PY'
+          import os, sys, hashlib, re
+          from pathlib import Path
+          evidence=Path(os.environ['RUNNER_TEMP'])/'round13-evidence'
+          report=(evidence/'RESULT.txt').read_text()
+          assert (evidence/'source-commit.txt').read_text().strip()==os.environ['BASE_SOURCE_COMMIT'], 'Source revision mismatch'
+          assert (evidence/'workflow-commit.txt').read_text().strip()==os.environ['BASE_WORKFLOW_COMMIT'], 'Workflow revision mismatch'
+          stages='ANDROIDSMOKE CRONETFIX DNSFIX DNSSMOKE OSV CREDENTIALFIX SOURCEFIX NATIVECHAIN MIGRATION RESOLVE VERSIONS COMPILE AUDIT POLICY ARTIFACTS DEEP SMOKE'.split()
+          for stage in stages:
+              assert re.search(r'^'+stage+r': success$',report,re.M), 'Baseline stage not successful: '+stage
+          assert (evidence/'OSV-STATUS.txt').read_text().strip()=='COMPLETE', 'Baseline OSV incomplete'
+          assert 'Coordinates with advisory matches: 0' in (evidence/'OSV-REPORT.txt').read_text(), 'Unexpected OSV report'
+          hashes=(evidence/'ARTIFACT-HASHES.txt').read_bytes()
+          lines=[s for s in hashes.decode().splitlines()[1:] if s.strip()]
+          assert len(lines)==113, 'Unexpected number of baseline artifact hashes: '+str(len(lines))
+          coords=set((evidence/'RUNTIME-VERSIONS.txt').read_text().splitlines())
+          assert len(coords)==116, 'Unexpected baseline coordinate count: '+str(len(coords))
+          (Path('review')/'BASELINE-HASHES.txt').write_bytes(hashes)
+          (Path('review')/'BASELINE-COORDINATES.txt').write_text('\n'.join(sorted(coords))+'\n')
+          (Path('review')/'BASELINE.txt').write_text('Round 13 run: '+sys.argv[1]+'\nSource commit: '+os.environ['BASE_SOURCE_COMMIT']+'\nWorkflow commit: '+os.environ['BASE_WORKFLOW_COMMIT']+'\nBaseline stages verified: '+str(len(stages))+'\nBaseline hash report SHA-256: '+hashlib.sha256(hashes).hexdigest()+'\n')
+          print('Validated successful baseline evidence; 113 external artifact files, 116 coordinates')
+          PY
+
+      - name: Compare fresh downloads from canonical repositories
+        id: compare
+        if: steps.evidence.outcome == 'success'
+        run: |
+          set -euo pipefail
+          exec > >(tee review/compare.log) 2>&1
+          python3 - <<'PY'
+          import concurrent.futures, hashlib, re, time, urllib.request, urllib.error, urllib.parse
+          from collections import Counter
+          from pathlib import Path
+          root=Path('review')
+          central='https://repo.maven.apache.org/maven2/'
+          google='https://dl.google.com/dl/android/maven2/'
+          hosts={'repo.maven.apache.org','dl.google.com'}
+          class RestrictRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  u=urllib.parse.urlsplit(newurl)
+                  if u.scheme!='https' or u.netloc not in hosts:
+                      raise ValueError('Redirect outside allowed HTTPS repositories')
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          # No Gradle caches, build scripts, credentials, JitPack or arbitrary repository URLs.
+          opener=urllib.request.build_opener(RestrictRedirect())
+          safe=re.compile(r'[A-Za-z0-9_.+\-]+\Z')
+          rows=[]
+          for line in (root/'BASELINE-HASHES.txt').read_text().splitlines()[1:]:
+              if not line.strip(): continue
+              expected,coord,filename=line.split('  ')
+              group,artifact,version=coord.split(':')
+              assert re.fullmatch(r'[0-9a-f]{64}',expected), 'Invalid digest'
+              assert all(safe.fullmatch(v) and v not in ('.','..') for v in [group,artifact,version,filename]), 'Unexpected Maven path component'
+              assert all(p not in ('','.','..') for p in group.split('.')), 'Invalid Maven group'
+              assert filename.startswith(artifact+'-'+version) and filename.endswith(('.jar','.aar','.zip')), 'Unexpected artifact filename: '+filename
+              rows.append((expected,coord,filename,group,artifact,version))
+          assert len(rows)==113 and len({(x[1],x[2]) for x in rows})==113, 'Unexpected artifact count or duplicates'
+          coords=set((root/'BASELINE-COORDINATES.txt').read_text().splitlines())
+          represented={x[1] for x in rows}
+          assert represented <= coords, 'Unexpected artifact coordinate'
+          def fetch(url):
+              for attempt in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={'User-Agent':'SmartTube-Hardened-origin-audit/1.0','Accept-Encoding':'identity'})
+                      with opener.open(req,timeout=25) as response:
+                          if response.status!=200: return ('HTTP '+str(response.status),None)
+                          u=urllib.parse.urlsplit(response.geturl())
+                          if u.scheme!='https' or u.netloc not in hosts: return ('UNAPPROVED_ENDPOINT',None)
+                          if response.headers.get('Content-Encoding','identity').lower()!='identity': return ('UNEXPECTED_ENCODING',None)
+                          declared=response.headers.get('Content-Length')
+                          if declared and int(declared)>128*1024*1024: return ('SIZE_LIMIT',None)
+                          h=hashlib.sha256(); size=0
+                          while True:
+                              data=response.read(1024*1024)
+                              if not data: break
+                              size+=len(data)
+                              if size>128*1024*1024: return ('SIZE_LIMIT',None)
+                              h.update(data)
+                          if size==0 or (declared and size!=int(declared)): return ('INCOMPLETE_DOWNLOAD',None)
+                          return ('OK',h.hexdigest())
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (429,500,502,503,504) or attempt==2: return ('HTTP '+str(e.code),None)
+                  except (OSError,ValueError) as e:
+                      if attempt==2: return (type(e).__name__,None)
+                  time.sleep(2**attempt)
+              return ('DOWNLOAD_FAILED',None)
+          def compare(row):
+              expected,coord,filename,group,artifact,version=row
+              relative='/'.join(urllib.parse.quote(s,safe='') for s in [*group.split('.'),artifact,version,filename])
+              bases=[google,central] if group.startswith(('androidx.','com.android.','com.google.android.')) else [central,google]
+              attempts=[]
+              for base in bases:
+                  url=base+relative
+                  status,digest=fetch(url)
+                  attempts.append(url+' ['+status+']')
+                  if digest is not None:
+                      # Never mask a mismatch by searching another mirror.
+                      return ('MATCH' if digest==expected else 'MISMATCH',coord,filename,expected,digest,'; '.join(attempts))
+              return ('UNVERIFIED',coord,filename,expected,'-', '; '.join(attempts))
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              results=list(pool.map(compare,rows))
+          counts=Counter(x[0] for x in results)
+          detail=['status\tcoordinate\tfilename\tbaseline_sha256\tfresh_sha256\trepository_attempts']
+          detail.extend('\t'.join(x) for x in results)
+          (root/'REPOSITORY-COMPARISON.tsv').write_text('\n'.join(detail)+'\n')
+          missing=sorted(coords-represented)
+          summary=['Fresh HTTPS repository comparison of Round 13 observed runtime artifact hashes; not signature or malware verification.',
+                   'Runtime coordinates: '+str(len(coords)), 'Artifact files compared: '+str(len(results)),
+                   'Matching fresh files: '+str(counts['MATCH']), 'Mismatches: '+str(counts['MISMATCH']),
+                   'Unverified files: '+str(counts['UNVERIFIED']), 'Coordinates without selected files: '+str(len(missing)), *missing,
+                   '', 'Mismatches and unavailable artifacts:']
+          summary.extend(' | '.join(x) for x in results if x[0]!='MATCH')
+          summary += ['', 'Native-engine-containing artifact results:']
+          summary.extend(' | '.join(x[:3]) for x in results if any(s in x[1] for s in ('conscrypt','j2v8','webpdecoder')))
+          summary += ['', 'A match means identical bytes from a fresh repository download, not independently established publisher identity or safety.',
+                      'Unavailable files are not treated as safe or malicious. Local modules, compiler/build dependencies and native vulnerabilities are outside this comparison.']
+          (root/'PROVENANCE.txt').write_text('\n'.join(summary)+'\n')
+          print('\n'.join(summary))
+          if missing:
+              print('COVERAGE LIMITATION: coordinates without selected files remain outside this comparison')
+          if counts['MISMATCH'] or counts['UNVERIFIED']:
+              print('REVIEW REQUIRED: artifact comparison is incomplete or has differences')
+              raise SystemExit(1)
+          PY
+
+      - name: Summarize findings
+        if: always()
+        env:
+          EVIDENCE: ${{ steps.evidence.outcome }}
+          COMPARE: ${{ steps.compare.outcome }}
+        run: |
+          mkdir -p review
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root=Path('review')
+          lines=['SMARTTUBE ROUND 14 REPOSITORY ORIGIN REVIEW','EVIDENCE: '+os.environ['EVIDENCE'],'COMPARE: '+os.environ['COMPARE']]
+          for name in ['BASELINE.txt','PROVENANCE.txt']:
+              p=root/name
+              if p.is_file(): lines += ['',name,p.read_text()]
+          if os.environ['EVIDENCE']!='success' and (root/'evidence.log').is_file():
+              lines += ['', 'Evidence retrieval diagnostic:', '\n'.join((root/'evidence.log').read_text(errors='replace').splitlines()[-25:])]
+          if not (root/'PROVENANCE.txt').exists():
+              lines += ['', 'INCOMPLETE: comparison report was not produced.']
+              if (root/'compare.log').is_file(): lines += (root/'compare.log').read_text(errors='replace').splitlines()[-25:]
+          lines += ['', 'No new APK was built or signed. No application code was changed. Not a production approval.']
+          result='\n'.join(lines)+'\n'
+          (root/'RESULT.txt').write_text(result)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: f.write('```text\n'+result+'```\n')
+          print(result)
+          PY
+
+      - name: Upload comparison reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Round14-Origin-Review
+          path: review/
+          if-no-files-found: error
+          retention-days: 30
