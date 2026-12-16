@@ -1,0 +1,102 @@
+name: SmartTube Targeted Source Review
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout verified baseline
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          submodules: recursive
+          persist-credentials: false
+      - name: Export targeted tracked source only
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, re, hashlib
+          root = Path.cwd()
+          out = root / 'targeted-review'
+          out.mkdir(exist_ok=True)
+          repos = {
+              '.': '2cd908706992e3c276a46578c06e7eeeacfaa47a',
+              'MediaServiceCore': 'ea0e04ad45427eff455eb1f2eb1323c697be4e6a',
+              'SharedModules': '3ba376dd50714984705314680d9a28a24c06a96d',
+              'MediaServiceCore/SharedModules': '3ba376dd50714984705314680d9a28a24c06a96d',
+          }
+          def git(repo, *args):
+              return subprocess.check_output(['git', '-C', str(root / repo), *args])
+          provenance = []
+          for repo, expected in repos.items():
+              actual = git(repo, 'rev-parse', 'HEAD').decode().strip()
+              if actual != expected:
+                  raise SystemExit(f'Unexpected checkout: {repo}: {actual}')
+              provenance.append(f'{repo}: {actual}')
+          (out / 'REVISIONS.txt').write_text('\n'.join(provenance) + '\n')
+          # Only named production source files; never read device data, tests,
+          # environment variables, signing material, or untracked files.
+          groups = {
+              'DNS': {'PublicDnsResolver', 'GoogleResolver', 'DohProviders'},
+              'TLS': {'OkHttpCommons', 'Tls12SocketFactory', 'NetworkHelpers', 'HttpURLConnectionUtils', 'OkHttpManager', 'RetrofitOkHttpHelper', 'HTTPClient'},
+              'Accounts': {'OAuth2AccountManager', 'OAuth2AccountManagerBase', 'OAuth2Service', 'GoogleSignInService', 'GoogleAccount', 'YouTubeAccountManager', 'YouTubeSignInService', 'YouTubeAccount', 'KeptTokens', 'MediaServicePrefs', 'SharedPreferencesBase', 'SharedPreferencesHelper', 'AccountsData', 'AppPrefs', 'AccessToken', 'AuthHeader', 'AuthService'},
+              'Native-WebView': {'V8Runtime', 'LibraryLoader', 'WebViewUtil', 'WebBrowserFragment', 'PoTokenWebView', 'PoTokenWebView2', 'PoTokenWebView3', 'PoTokenWebView4', 'TvPoTokenWebView4'},
+              'External-entrypoints': {'BackupReceiverActivity', 'RemoteControlReceiver', 'VideoContentProvider', 'SearchableActivity', 'UpdateChannelsReceiver', 'IntentExtractor', 'DialServer', 'MainApplication', 'AppDownloader', 'AppVersionChecker', 'DownloadManagerTask', 'BackupManager', 'BackupAndRestoreManager'},
+          }
+          wanted = set().union(*groups.values())
+          # Collect full implementations for targeted names and a short caller index.
+          # Identical SharedModules commits: read the canonical checkout once.
+          needles = re.compile(r'\b(?:PublicDnsResolver|GoogleResolver|DohProviders|OkHttpCommons|KeptTokens|BackupReceiverActivity|OAuth2AccountManagerBase|SharedPreferencesHelper|V8Runtime)\b')
+          found, caller_index, skipped = set(), [], []
+          for repo in ('.', 'MediaServiceCore', 'SharedModules'):
+              paths = git(repo, 'ls-files', '-z').decode().split('\0')
+              for rel in sorted(set(paths)):
+                  p = Path(rel)
+                  if p.suffix not in {'.java', '.kt'} or '/src/main/' not in '/' + rel:
+                      continue
+                  if any(x in p.parts for x in ('test', 'androidTest', 'demos', 'testutils', 'testutils_robolectric')):
+                      continue
+                  if p.stem in wanted:
+                      raw = git(repo, 'show', 'HEAD:' + rel)
+                      if len(raw) > 300_000:
+                          skipped.append(f'{repo}/{rel}: oversized')
+                          continue
+                      found.add(p.stem)
+                      section = next(k for k, names in groups.items() if p.stem in names)
+                      target = out / section / (('app' if repo == '.' else repo) + '/' + rel + '.txt')
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      target.write_bytes(raw)
+                  # Read only tracked production code for caller locations, not values.
+                  src = root / repo / rel
+                  if not src.is_file() or src.is_symlink() or src.stat().st_size > 300_000:
+                      continue
+                  for n, line in enumerate(src.read_text(errors='replace').splitlines(), 1):
+                      match = needles.search(line)
+                      if match:
+                          caller_index.append(f'{repo}/{rel}:{n}: {match.group()}')
+          (out / 'CALLERS.txt').write_text('\n'.join(caller_index) + '\n')
+          files = sorted(p for p in out.rglob('*.txt') if p.name not in {'REVISIONS.txt', 'CALLERS.txt'})
+          listing = ['Baseline source only; Round 7 migration patches are separate.',
+                     'No build, runtime data, or credentials from a device were collected.',
+                     f'Selected source files: {len(files)}',
+                     'Requested names not located: ' + ', '.join(sorted(wanted - found)),
+                     *skipped, '', 'SHA256 / relative file:']
+          listing += [f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out)}' for p in files]
+          (out / 'INDEX.txt').write_text('\n'.join(listing) + '\n')
+          print(f'Exported {len(files)} source files and {len(caller_index)} caller locations')
+          if not {'PublicDnsResolver', 'GoogleResolver', 'OkHttpCommons', 'KeptTokens'}.issubset(found):
+              raise SystemExit('One or more essential files missing; check INDEX.txt')
+          PY
+      - name: Upload targeted source bundle
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Targeted-Source-Review
+          path: targeted-review/
+          if-no-files-found: error
+          retention-days: 7
