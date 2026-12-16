@@ -1,4 +1,4 @@
-name: SmartTube Hardening Lab - Round 11 Cronet removal
+name: SmartTube Hardening Lab - Round 11 Cronet removal (annotation fix)
 
 'on':
   workflow_dispatch:
@@ -93,7 +93,8 @@ jobs:
           block = '\nallprojects {\n    configurations.configureEach {\n        resolutionStrategy {\n'
           block += ''.join("            force '" + d + "'\n" for d in deps)
           block += '        }\n    }\n}\n'
-          block += "\nproject(':youtubeapi') {\n    plugins.withId('com.android.library') {\n        dependencies.add('implementation', 'com.google.code.findbugs:jsr305:3.0.2')\n    }\n}\n"
+          for module in (':youtubeapi', ':common'):
+              block += "\nproject('" + module + "') {\n    plugins.withId('com.android.library') {\n        dependencies.add('implementation', 'com.google.code.findbugs:jsr305:3.0.2')\n    }\n}\n"
           p.write_text(s + block)
           PY
 
@@ -129,7 +130,7 @@ jobs:
           else:
               s = 'pluginManagement {' + block + '}\n\n' + s
           p.write_text(s)
-          edits = ['Explicit :youtubeapi implementation dependency: com.google.code.findbugs:jsr305:3.0.2']
+          edits = ['Explicit ' + module + ' implementation dependency: com.google.code.findbugs:jsr305:3.0.2' for module in (':youtubeapi', ':common')]
           for rel in ('youtubeapi/app/potokennp2/core/PoTokenProvider.java',
                       'youtubeapi/app/potokennp2/core/PoTokenResult.java',
                       'googlecommon/common/helpers/RandomStringFromAlphabetGenerator.java'):
@@ -714,13 +715,15 @@ jobs:
                               if (versions != ['1.8.22']) throw new GradleException('Unexpected Kotlin compiler: ' + module + ' ' + versions)
                           }
                       }
-                      def yp = gradle.rootProject.project(':youtubeapi')
-                      def jc = yp.configurations.getByName('stfdroidReleaseCompileClasspath')
-                      def annotations = jc.incoming.resolutionResult.allComponents.collect { it.id }
-                          .findAll { it instanceof ModuleComponentIdentifier && it.group == 'com.google.code.findbugs' && it.module == 'jsr305' }
-                          .collect { it.version }.unique()
-                      info.append("JSR305 :youtubeapi compile classpath: ${annotations}\n")
-                      if (annotations != ['3.0.2']) throw new GradleException('JSR305 missing or wrong version: ' + annotations)
+                      [':youtubeapi', ':common'].each { module ->
+                          def mp = gradle.rootProject.project(module)
+                          def jc = mp.configurations.getByName('stfdroidReleaseCompileClasspath')
+                          def annotations = jc.incoming.resolutionResult.allComponents.collect { it.id }
+                              .findAll { it instanceof ModuleComponentIdentifier && it.group == 'com.google.code.findbugs' && it.module == 'jsr305' }
+                              .collect { it.version }.unique()
+                          info.append("JSR305 ${module} compile classpath: ${annotations}\n")
+                          if (annotations != ['3.0.2']) throw new GradleException('JSR305 missing or wrong version for ' + module + ': ' + annotations)
+                      }
                       gradle.rootProject.allprojects.each { module ->
                           def kc = module.configurations.findByName('kotlinCompilerClasspath')
                           if (kc != null && kc.canBeResolved) {
@@ -1344,11 +1347,18 @@ jobs:
                   if name == 'build.log':
                       task = '(before first task header)'
                       selected = []
-                      for line in p.read_text(errors='replace').splitlines():
+                      raw = p.read_text(errors='replace').splitlines()
+                      for idx, line in enumerate(raw):
                           if line.startswith('> Task '):
                               task = line
                           if re.search(r'REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I):
-                              entry = task + '\n' + line
+                              context = [line]
+                              if re.search(r'\.java:\d+: error:', line):
+                                  for extra in raw[idx+1:idx+5]:
+                                      if extra.startswith('> Task ') or re.search(r'\.java:\d+: error:', extra):
+                                          break
+                                      context.append(extra)
+                              entry = task + '\n' + '\n'.join(context)
                               if entry not in selected:
                                   selected.append(entry)
                       matches = selected if len(selected) <= 55 else selected[:25] + ['... omitted; full build.log in report artifact ...'] + selected[-30:]
