@@ -1052,9 +1052,10 @@ jobs:
           trap 'rm -f "$attempt_log"' EXIT
           delays=(90 180 360 600)
           : > "$log"
+          refresh=()
           for ((attempt=0; attempt<=${#delays[@]}; attempt++)); do
             printf '\nGradle attempt %s of %s\n' "$((attempt+1))" "$(( ${#delays[@]}+1 ))" | tee -a "$log"
-            if "$@" > "$attempt_log" 2>&1; then
+            if "$@" "${refresh[@]}" > "$attempt_log" 2>&1; then
               rc=0
             else
               rc=$?
@@ -1063,10 +1064,23 @@ jobs:
             if (( rc == 0 )); then
               exit 0
             fi
-            if (( attempt == ${#delays[@]} )) || ! grep -Eqi 'status code 429|HTTP[^[:alnum:]]*429|Too Many Requests' "$attempt_log"; then
+            refresh=()
+            if grep -Fq 'Could not find org.jetbrains.kotlin:kotlin-gradle-plugin:1.8.22' "$attempt_log"; then
+              reason='Pinned Kotlin plugin reported missing'
+              # Diagnostic only: never use this download as a build input.
+              url='https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin/1.8.22/kotlin-gradle-plugin-1.8.22.pom'
+              status=$(curl --silent --show-error --connect-timeout 10 --max-time 25 --output /dev/null --write-out '%{http_code}' "$url" 2>> "$log") || status="${status:-000} (transport failure)"
+              printf 'Maven Central Kotlin POM GET status: %s\n' "$status" | tee -a "$log"
+              refresh=(--refresh-dependencies)
+            elif grep -Eqi 'status code 429|HTTP[^[:alnum:]]*429|Too Many Requests' "$attempt_log"; then
+              reason='HTTP 429'
+            else
               exit "$rc"
             fi
-            printf 'HTTP 429 retry delay: %s seconds\n' "${delays[attempt]}" | tee -a "$log"
+            if (( attempt == ${#delays[@]} )); then
+              exit "$rc"
+            fi
+            printf '%s; retry delay: %s seconds; refresh=%s\n' "$reason" "${delays[attempt]}" "${refresh[*]:-no}" | tee -a "$log"
             sleep "${delays[attempt]}"
           done
           RETRY
@@ -2242,7 +2256,7 @@ jobs:
               if p.is_file(): lines += ['', p.name, p.read_text(errors='replace')]
           for p in sorted(r.glob('*.log')):
               raw = p.read_text(errors='replace').splitlines()
-              hits = [x for x in raw if re.search(r'PASS_APP_PROBE_|FAIL_APP_PROBE_|PASS_CREDENTIAL_PROBE|INSTRUMENTATION_CODE:|BUILD FAILED|BUILD SUCCESSFUL|Could not |429|^e:|error:|Traceback|AssertionError|REVIEW REQUIRED', x, re.I)]
+              hits = [x for x in raw if re.search(r'PASS_APP_PROBE_|FAIL_APP_PROBE_|PASS_CREDENTIAL_PROBE|INSTRUMENTATION_CODE:|BUILD FAILED|BUILD SUCCESSFUL|Could not |429|Gradle attempt|Maven Central Kotlin POM GET status|retry delay|^e:|error:|Traceback|AssertionError|REVIEW REQUIRED', x, re.I)]
               if any(os.getenv(k) != 'success' for k in keys[1:]): hits += raw[-25:]
               if hits: lines += ['', p.name, '\n'.join(hits[-40:])]
           lines += ['', 'Experimental unsigned build; emulator-only disposable signing. Not production approval.', 'END ROUND 20 REPORT']
