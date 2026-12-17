@@ -1,4 +1,4 @@
-name: SmartTube Hardening Lab - Round 19 sensitive permission minimisation
+name: SmartTube Hardening Lab - Round 19 sensitive permission minimisation (rate-limit retry)
 
 'on':
   workflow_dispatch:
@@ -15,7 +15,7 @@ jobs:
       max-parallel: 1
       matrix:
         candidate: [v044-http412]
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Checkout source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -970,14 +970,36 @@ jobs:
               }
           }
           GRADLE
+          cat > "$RUNNER_TEMP/gradle-rate-limit-retry.sh" <<'RETRY'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          log=$1
+          shift
+          attempt_log=$(mktemp)
+          trap 'rm -f "$attempt_log"' EXIT
+          delays=(90 180 360 600)
+          : > "$log"
+          for ((attempt=0; attempt<=${#delays[@]}; attempt++)); do
+            printf '\nGradle attempt %s of %s\n' "$((attempt+1))" "$(( ${#delays[@]}+1 ))" | tee -a "$log"
+            if "$@" > "$attempt_log" 2>&1; then
+              rc=0
+            else
+              rc=$?
+            fi
+            cat "$attempt_log" >> "$log"
+            if (( rc == 0 )); then
+              exit 0
+            fi
+            if (( attempt == ${#delays[@]} )) || ! grep -Eqi 'status code 429|HTTP[^[:alnum:]]*429|Too Many Requests' "$attempt_log"; then
+              exit "$rc"
+            fi
+            printf 'HTTP 429 retry delay: %s seconds\n' "${delays[attempt]}" | tee -a "$log"
+            sleep "${delays[attempt]}"
+          done
+          RETRY
           set +e
-          ./gradlew -I "$RUNNER_TEMP/runtime-inventory.gradle" :smarttubetv:hardeningInventory --no-daemon --console=plain > review/resolve.log 2>&1
+          bash "$RUNNER_TEMP/gradle-rate-limit-retry.sh" review/resolve.log ./gradlew -I "$RUNNER_TEMP/runtime-inventory.gradle" :smarttubetv:hardeningInventory --no-daemon --console=plain
           rc=$?
-          if [ "$rc" -ne 0 ] && grep -Eqi '429|Too Many Requests' review/resolve.log; then
-            sleep 60
-            ./gradlew -I "$RUNNER_TEMP/runtime-inventory.gradle" :smarttubetv:hardeningInventory --no-daemon --console=plain >> review/resolve.log 2>&1
-            rc=$?
-          fi
           set -e
           tail -n 60 review/resolve.log
           exit "$rc"
@@ -1034,13 +1056,8 @@ jobs:
           test ! -f keystore.properties
           chmod +x gradlew
           set +e
-          ./gradlew :smarttubetv:assembleStfdroidRelease --no-daemon --console=plain --no-parallel --max-workers=1 --stacktrace > review/build.log 2>&1
+          bash "$RUNNER_TEMP/gradle-rate-limit-retry.sh" review/build.log ./gradlew :smarttubetv:assembleStfdroidRelease --no-daemon --console=plain --no-parallel --max-workers=1 --stacktrace
           rc=$?
-          if [ "$rc" -ne 0 ] && grep -Eqi '429|Too Many Requests' review/build.log; then
-            sleep 60
-            ./gradlew :smarttubetv:assembleStfdroidRelease --no-daemon --console=plain --no-parallel --max-workers=1 --stacktrace >> review/build.log 2>&1
-            rc=$?
-          fi
           set -e
           tail -n 80 review/build.log
           if [ "$rc" -eq 0 ] && grep -Fq 'Module was compiled with an incompatible version of Kotlin' review/build.log; then
@@ -2122,7 +2139,7 @@ jobs:
           for name in ['privacy-hardening.log','permission-hardening.log','browser-hardening.log','component-hardening.log','cronet-hardening.log','dns-hardening.log','migration.log','credential-hardening.log','resolve.log','build.log','artifact-inventory.log','android-smoke.log','credential-probe-write.log','credential-probe-read.log','app-probe-credentials.log','app-probe-javascript.log','app-probe-tls.log','app-probe-webview.log','app-probe-browser.log','app-probe-permissions.log']:
               p = root/name
               if p.exists():
-                  matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'AssertionError|Traceback|Removed legacy DNSJava dependency|DNSJava dependency unexpectedly requested|Unexpected R8/D8 version|REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
+                  matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'AssertionError|Traceback|Removed legacy DNSJava dependency|DNSJava dependency unexpectedly requested|Unexpected R8/D8 version|REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Gradle attempt|HTTP 429 retry delay|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
                   if name in ('cronet-hardening.log','dns-hardening.log'):
                       raw = p.read_text(errors='replace').splitlines()
                       matches = raw if len(raw) <= 100 else raw[:40] + ['... omitted; full dns-hardening.log in artifact ...'] + raw[-60:]
@@ -2139,7 +2156,7 @@ jobs:
                       for idx, line in enumerate(raw):
                           if line.startswith('> Task '):
                               task = line
-                          if re.search(r'REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I):
+                          if re.search(r'REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Gradle attempt|HTTP 429 retry delay|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I):
                               context = [line]
                               if re.search(r'\.java:\d+: error:', line):
                                   for extra in raw[idx+1:idx+5]:
