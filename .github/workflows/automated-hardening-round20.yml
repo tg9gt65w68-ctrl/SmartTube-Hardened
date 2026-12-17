@@ -2232,34 +2232,36 @@ jobs:
           python3 - <<'PY'
           import os, re
           from pathlib import Path
-          root = Path('review')
-          lines = ['SMARTTUBE EXPERIMENTAL HARDENING RESULT']
-          if os.environ.get('OSV') == 'skipped':
-              (root/'OSV-STATUS.txt').write_text('NOT RUN: runtime resolution or version verification did not complete\n')
-          for key in ['CANDIDATE','ANDROIDSMOKE','NAVIGATIONFIX','PRIVACYFIX','PERMISSIONFIX','BROWSERFIX','PERMISSIONREVIEW','COMPONENTFIX','WEBVIEWFIX','CRONETFIX','DNSFIX','DNSSMOKE','OSV','CREDENTIALFIX','SOURCEFIX','NATIVECHAIN','MIGRATION','RESOLVE','VERSIONS','COMPILE','AUDIT','POLICY','ARTIFACTS','DEEP','SMOKE']:
-              lines.append(key + ': ' + os.environ.get(key, 'unknown'))
-          for name in ['source-commit.txt','workflow-commit.txt','MIGRATION.txt','COMPILER.txt','VERSION-CHECK.txt','OSV-REPORT.txt','OSV-STATUS.txt','CRONET-HARDENING.txt','CRONET-APK-CHECK.txt','DNS-HARDENING.txt','DNS-SMOKE.txt','ANDROID-SMOKE.txt','APP-INTEGRATION.txt','NAVIGATION-HARDENING.txt','WEBVIEW-HARDENING.txt','BROWSER-HARDENING.txt','PERMISSION-REVIEW.txt','PERMISSION-HARDENING.txt','PRIVACY-HARDENING.txt','PERMISSION-APK-CHECK.txt','COMPONENT-HARDENING.txt','COMPONENT-APK-CHECK.txt','TEST-SIGNATURE.txt','DEEP-RESULT.txt','ARTIFACT-COVERAGE.txt','HTTP-SMOKE.txt','SOURCE-HARDENING.txt','CREDENTIAL-HARDENING.txt','BACKUP-MANIFEST-CHECK.txt','NATIVE-CHAIN-SUMMARY.txt','FOCUSED-SOURCE-INDEX.txt']:
-              p = root/name
-              if p.exists():
-                  lines += ['', name, p.read_text()]
-          for name in ['navigation-hardening.log','privacy-hardening.log','permission-hardening.log','browser-hardening.log','component-hardening.log','cronet-hardening.log','dns-hardening.log','migration.log','credential-hardening.log','resolve.log','build.log','artifact-inventory.log','android-smoke.log','credential-probe-write.log','credential-probe-read.log','app-probe-credentials.log','app-probe-javascript.log','app-probe-tls.log','app-probe-webview.log','app-probe-browser.log','app-probe-permissions.log','app-probe-navigation.log']:
-              p = root/name
-              if p.exists():
-                  matches = [line for line in p.read_text(errors='replace').splitlines() if re.search(r'AssertionError|Traceback|Removed legacy DNSJava dependency|DNSJava dependency unexpectedly requested|Unexpected R8/D8 version|REVIEW REQUIRED|error:|^e:|^ERROR|What went wrong|Could not |Failed to transform|Too Many Requests|Gradle attempt|HTTP 429 retry delay|Error while dexing|NullPointerException|Execution failed|BUILD FAILED|BUILD SUCCESSFUL', line, re.I)]
-                  if name in ('cronet-hardening.log','dns-hardening.log'):
-                      raw = p.read_text(errors='replace').splitlines()
-                      matches = raw if len(raw) <= 100 else raw[:40] + ['... omitted; full dns-hardening.log in artifact ...'] + raw[-60:]
-                  if name == 'android-smoke.log':
-                      raw = p.read_text(errors='replace').splitlines()
-                      matches = [line for line in raw if re.search(r'PASS_CREDENTIAL_PROBE|FAIL_CREDENTIAL_PROBE|INSTRUMENTATION_|Status:|^Activity:|^Success$|error:|Exception|Error while|^FAIL|^Error|^adb:', line, re.I)]
-                      matches = matches[-25:] + ['--- Final log lines ---'] + raw[-20:]
-                  if name.startswith(('credential-probe-','app-probe-')):
-                      matches = p.read_text(errors='replace').splitlines()[-40:]
-                  if name == 'build.log':
-                      task = '(before first task header)'
-                      selected = []
-                      raw = p.read_text(errors='replace').splitlines()
-                      for idx, line in enumerate(raw):
-                          if line.startswith('> Task '):
-                              task = line
-                          if re.search(r
+          r = Path('review')
+          keys = 'CANDIDATE ANDROIDSMOKE NAVIGATIONFIX PRIVACYFIX PERMISSIONFIX BROWSERFIX PERMISSIONREVIEW COMPONENTFIX WEBVIEWFIX CRONETFIX DNSFIX DNSSMOKE OSV CREDENTIALFIX SOURCEFIX NATIVECHAIN MIGRATION RESOLVE VERSIONS COMPILE AUDIT POLICY ARTIFACTS DEEP SMOKE'.split()
+          lines = ['SMARTTUBE ROUND 20 RESULT'] + [f'{k}: {os.getenv(k, "unknown")}' for k in keys]
+          if os.getenv('OSV') == 'skipped':
+              (r/'OSV-STATUS.txt').write_text('NOT RUN: resolution or version check incomplete\n')
+          for name in 'source-commit workflow-commit NAVIGATION-HARDENING ANDROID-SMOKE APP-INTEGRATION OSV-REPORT OSV-STATUS NATIVE-CHAIN-SUMMARY ARTIFACT-COVERAGE PERMISSION-APK-CHECK VERSION-CHECK'.split():
+              p = r/(name+'.txt')
+              if p.is_file(): lines += ['', p.name, p.read_text(errors='replace')]
+          for p in sorted(r.glob('*.log')):
+              raw = p.read_text(errors='replace').splitlines()
+              hits = [x for x in raw if re.search(r'PASS_APP_PROBE_|FAIL_APP_PROBE_|PASS_CREDENTIAL_PROBE|INSTRUMENTATION_CODE:|BUILD FAILED|BUILD SUCCESSFUL|Could not |429|^e:|error:|Traceback|AssertionError|REVIEW REQUIRED', x, re.I)]
+              if any(os.getenv(k) != 'success' for k in keys[1:]): hits += raw[-25:]
+              if hits: lines += ['', p.name, '\n'.join(hits[-40:])]
+          lines += ['', 'Experimental unsigned build; emulator-only disposable signing. Not production approval.', 'END ROUND 20 REPORT']
+          report = '\n'.join(lines)+'\n'
+          (r/'RESULT.txt').write_text(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f: f.write(report)
+          print(report)
+          PY
+
+      - name: Upload small reports even on failure
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Round20-Review-${{ matrix.candidate }}
+          path: |
+            review/*.txt
+            review/*.patch
+            review/*.log
+            review/FOCUSED-SOURCE.zip
+            review/PERMISSION-SOURCE.zip
+          if-no-files-found: error
+          retention-days: 30
