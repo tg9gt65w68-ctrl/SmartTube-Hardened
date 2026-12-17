@@ -2323,3 +2323,48 @@ jobs:
           import os, re
           from pathlib import Path
           r = Path('review')
+          keys = 'CANDIDATE ANDROIDSMOKE ENGINECHECK NAVIGATIONFIX PRIVACYFIX PERMISSIONFIX BROWSERFIX PERMISSIONREVIEW COMPONENTFIX WEBVIEWFIX CRONETFIX DNSFIX DNSSMOKE OSV CREDENTIALFIX SOURCEFIX NATIVECHAIN MIGRATION RESOLVE VERSIONS COMPILE AUDIT POLICY ARTIFACTS DEEP SMOKE'.split()
+          lines = ['SMARTTUBE ROUND 21 RESULT'] + [f'{k}: {os.getenv(k, "unknown")}' for k in keys]
+          if os.getenv('OSV') == 'skipped':
+              (r/'OSV-STATUS.txt').write_text('NOT RUN: resolution or version check incomplete\n')
+          for name in 'source-commit workflow-commit ENGINE-CHECK NAVIGATION-HARDENING ANDROID-SMOKE APP-INTEGRATION OSV-REPORT OSV-STATUS NATIVE-CHAIN-SUMMARY ARTIFACT-COVERAGE PERMISSION-APK-CHECK VERSION-CHECK'.split():
+              p = r/(name+'.txt')
+              if p.is_file(): lines += ['', p.name, p.read_text(errors='replace')]
+          for p in sorted(r.glob('*.log')):
+              raw = p.read_text(errors='replace').splitlines()
+              hits = [x for x in raw if re.search(r'PASS_APP_PROBE_|FAIL_APP_PROBE_|PASS_CREDENTIAL_PROBE|INSTRUMENTATION_CODE:|BUILD FAILED|BUILD SUCCESSFUL|Could not |429|Gradle attempt|Maven Central Kotlin POM GET status|retry delay|^e:|error:|Traceback|AssertionError|REVIEW REQUIRED', x, re.I)]
+              if any(os.getenv(k) != 'success' for k in keys[1:]): hits += raw[-25:]
+              if hits: lines += ['', p.name, '\n'.join(hits[-40:])]
+          lines += ['', 'Experimental unsigned build; emulator-only disposable signing. Not production approval.', 'END ROUND 21 REPORT']
+          report = '\n'.join(lines)+'\n'
+          (r/'RESULT.txt').write_text(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f: f.write(report)
+          print(report)
+          PY
+
+      - name: Upload small reports even on failure
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Round21-Review-${{ matrix.candidate }}
+          path: |
+            review/*.txt
+            review/*.patch
+            review/*.log
+            review/FOCUSED-SOURCE.zip
+            review/PERMISSION-SOURCE.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Require complete successful Round 21 evidence
+        if: always()
+        run: |
+          test -s review/RESULT.txt
+          grep -Fxq 'END ROUND 21 REPORT' review/RESULT.txt
+          for stage in ANDROIDSMOKE ENGINECHECK NAVIGATIONFIX PRIVACYFIX PERMISSIONFIX BROWSERFIX PERMISSIONREVIEW COMPONENTFIX WEBVIEWFIX CRONETFIX DNSFIX DNSSMOKE OSV CREDENTIALFIX SOURCEFIX NATIVECHAIN MIGRATION RESOLVE VERSIONS COMPILE AUDIT POLICY ARTIFACTS DEEP SMOKE; do
+            if ! grep -Fxq "$stage: success" review/RESULT.txt; then
+              echo "Required stage did not succeed: $stage"
+              exit 1
+            fi
+          done
+          echo 'PASS: complete Round 21 stage evidence'
