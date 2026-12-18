@@ -1,0 +1,402 @@
+name: SmartTube Hardening Lab - Round 23 build dependency remediation and source review
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    env:
+      CANDIDATE: v044-http412
+    steps:
+      - name: Checkout exact app source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Checkout exact successful Round 21 workflow
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+          persist-credentials: false
+          path: baseline
+      - name: Set up Java 17 without dependency cache
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify Gradle distribution before execution
+        id: toolchain
+        run: |
+          export GRADLE_USER_HOME="$RUNNER_TEMP/round23-gradle-home"
+          printf 'GRADLE_USER_HOME=%s\n' "$GRADLE_USER_HOME" >> "$GITHUB_ENV"
+          mkdir -p review "$GRADLE_USER_HOME"
+          test "$(git rev-parse HEAD)" = 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          test "$(git -C ../baseline rev-parse HEAD)" = d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+          git rev-parse HEAD > review/source-commit.txt
+          git submodule status --recursive > review/submodules.txt
+          printf '%s\n' "$GITHUB_SHA" > review/workflow-commit.txt
+          printf '%s\n' d8fd644fc7940784e68819bcc2edf6a2cfd755e3 > review/baseline-workflow.txt
+          zip="$RUNNER_TEMP/gradle-7.5-bin.zip"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 4 --max-time 300 https://services.gradle.org/distributions/gradle-7.5-bin.zip -o "$zip"
+          printf '%s  %s\n' cb87f222c5585bd46838ad4db78463a5c5f3d336e5e2b98dc7c0c586527351c2 "$zip" | sha256sum -c | tee review/TOOLCHAIN.txt
+          unzip -q "$zip" -d "$RUNNER_TEMP/round23-toolchain"
+          echo 'PASS: official Gradle 7.5 distribution checksum verified before execution' >> review/TOOLCHAIN.txt
+          echo 'Wrapper scripts and JAR deliberately not executed' >> review/TOOLCHAIN.txt
+          sha256sum gradle/wrapper/gradle-wrapper.jar >> review/TOOLCHAIN.txt
+          cat gradle/wrapper/gradle-wrapper.properties >> review/TOOLCHAIN.txt
+          java -version 2>> review/TOOLCHAIN.txt
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install "platforms;android-34" "build-tools;30.0.3" "ndk;21.0.6113669"
+      - name: Replay hash checked Round 21 source patches
+        id: replay
+        run: |
+          python3 - <<'PY'
+          import hashlib, re, subprocess, os
+          from pathlib import Path
+          s=Path('../baseline/.github/workflows/automated-hardening-round21.yml').read_text()
+          blocks={}
+          for b in re.split(r'(?m)^      - name: ',s)[1:]:
+              name,_,rest=b.partition('\n')
+              m=re.search(r'(?m)^        run: \|\n((?:^          .*\n|^\n)*)',rest)
+              if m: blocks[name]='\n'.join(x[10:] if x.startswith('          ') else x for x in m[1].splitlines()).rstrip()+'\n'
+          expected={
+              'Apply initial hardening': '5aa8c0cf3fdb1872b88c194b3ecc8d0c3c6838c7fc0d22575bbbc46edb2a3d05',
+              'Select candidate dependencies': 'e2334a6250dee1e02cf9c203f5134c69705cdad8eb99fdf596e0d84e2be5d8ff',
+              'Apply compiler override and OkHttp source migration': '33b9e599d678ef860ae8d760a9d8974b9c58957ee76e32d4c796ac9294fcf7b8',
+              'Apply reviewed TLS and logging corrections': 'e0739215fc1bf76e992a1d6a1f600516fc94fd6658047c573e9e1489bc34b82b',
+              'Protect credential storage and suspend unsafe backups': 'e9c9030a8b6450d48e59c7193b892dfec7e31d02a2a6a2d9f9d0eacb7c216607',
+              'Record source revisions before DNS changes': 'f97aa8ee4b78600b27c1d96865eb2d9a1362bef180ee351011538e7683c7a3c6',
+              'Replace legacy DNSJava resolvers with HTTPS DNS': '5eead3119a5aff94de0e2e7732dc4348de0dfbe626f0d7970af1bf30d902747c',
+              'Remove embedded Cronet networking engine': 'ba7185e3de014eb3130aac251c75e9e445aacb8c56c003ce5763daac8220898a',
+              'Restrict isolated WebView local resource access': '917eef3ee4b9115f8482e263f0ce23ff27471da56968d3907436fa56fbedfdd7',
+              'Restrict selected exported components': '334251280d825207a4067214ff0f07e4fd6a843f8b927ec621f41a6567f73a7b',
+              'Restrict separate browser WebView local access': '63d8cc743d67a94f9227a61c1ea2f147769c9e5903f490482f67c1725cc9d3a8',
+              'Make internal components explicit and remove invalid permission declaration': '1b0f2382a434191fa6b61e34b5389b87e875a87c5e44a2ebb2cbcc579410aaf6',
+              'Remove unnecessary Bluetooth and owner-info access': 'c8ebcd046820ea90cfb4a3d0135c874907ca2c3c3ec0dc6f27cbf5592866630a',
+              'Restrict isolated WebView navigation callbacks and bridge lifetime': 'e924ed7b256ea4712bcfa3dad120ac10163f48771d3e804ecb278b7025d0c2c8',
+              'Resolve exact runtime versions': '8381e603158eba59a4b77644c14e7b3e63fa541ca43631e34b34a9a2e09271b8',
+          }
+          for name,digest in expected.items():
+              assert name in blocks, 'Missing baseline step: '+name
+              assert hashlib.sha256(blocks[name].encode()).hexdigest()==digest, 'Unexpected baseline step hash: '+name
+          for name in expected:
+              if name=='Resolve exact runtime versions': continue
+              print('Replaying '+name,flush=True)
+              subprocess.run(['bash','--noprofile','--norc','-eo','pipefail','-c',blocks[name]],check=True)
+          retry=re.search(r"(?ms)^cat > \"\$RUNNER_TEMP/gradle-rate-limit-retry.sh\" <<'RETRY'\n(.*?)^RETRY$",blocks['Resolve exact runtime versions'])
+          assert retry, 'Missing validated retry script'
+          (Path(os.environ['RUNNER_TEMP'])/'round23-retry.sh').write_text(retry[1])
+          Path('review/REPLAY.txt').write_text('PASS: '+str(len(expected)-1)+' exact Round 21 steps replayed; retry script hash checked\n')
+          PY
+      - name: Inspect security-sensitive source and isolate build cache
+        id: sourcecheck
+        run: |
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cat > "$GRADLE_USER_HOME/init.d/round23-build-only.gradle" <<'GRADLE'
+          // Buildscript classpath only. Never change app runtime configurations here.
+          def upgrades = [
+              'com.google.code.gson:gson':'2.10.1',
+              'com.google.guava:guava':'33.7.2-jre',
+              'commons-io:commons-io':'2.16.1',
+              'org.apache.commons:commons-compress':'1.27.1',
+              'org.apache.httpcomponents:httpclient':'4.5.14',
+              'org.jdom:jdom2':'2.0.6.1',
+              'xerces:xercesImpl':'2.12.2',
+              'org.json:json':'20240303'
+          ]
+          gradle.beforeProject { p ->
+              p.buildscript.configurations.matching { it.name == 'classpath' }.configureEach { c ->
+                  c.resolutionStrategy.eachDependency { d ->
+                      def v = upgrades[d.requested.group + ':' + d.requested.name]
+                      if (v != null) { d.useVersion(v); d.because('Round 23 experimental build-only advisory remediation') }
+                  }
+              }
+          }
+          GRADLE
+          cp "$GRADLE_USER_HOME/init.d/round23-build-only.gradle" review/BUILD-OVERRIDES.gradle.txt
+          python3 - <<'PY'
+          import re, subprocess, collections, urllib.parse
+          from pathlib import Path
+          r=Path('review')
+          patterns={
+              'dynamic_code':r'\b(?:DexClassLoader|InMemoryDexClassLoader|PathClassLoader|DexFile\.loadDex|System\.load(?:Library)?|Runtime\.getRuntime\(\)\.exec|ProcessBuilder)\b',
+              'install_update':r'ACTION_INSTALL_PACKAGE|REQUEST_INSTALL_PACKAGES|PackageInstaller|setDataAndType.*package-archive|\b(?:AppDownloader|AppVersionChecker)\b',
+              'tls_override':r'onReceivedSslError|SslErrorHandler|HostnameVerifier|X509TrustManager|checkServerTrusted|setSSLSocketFactory|sslSocketFactory\(',
+              'web_bridge':r'addJavascriptInterface|@JavascriptInterface|evaluateJavascript\(|loadDataWithBaseURL\(',
+              'credential_export':r'get(?:MediaServiceAccountData|OAuth2AccountData|MediaServiceData)\(|lock_screen_owner_info|WRITE_EXTERNAL_STORAGE',
+              'network_listener':r'\b(?:ServerSocket|DatagramSocket|NanoHTTPD|MulticastSocket)\b',
+              'logging_sensitive':r'(?i)\b(?:Log|Logger)\.\w+\(.*(?:token|cookie|authorization|password|credential)',
+              'build_cache':r'(?i)buildCache\s*\{|org\.gradle\.caching|kotlin\.caching\.enabled|remote\s*\(.*BuildCache',
+          }
+          rx={k:re.compile(v) for k,v in patterns.items()}
+          files=subprocess.check_output(['git','ls-files','--recurse-submodules','-z']).decode().split('\0')
+          counts=collections.Counter(); hosts=collections.Counter(); hits=[]; skipped=[]; scanned=0
+          for name in sorted(set(files)):
+              p=Path(name)
+              if not name or not p.is_file() or p.is_symlink() or p.suffix.lower() not in {'.java','.kt','.xml','.gradle','.kts','.properties','.js','.html','.c','.cpp','.h'}: continue
+              if p.stat().st_size>2_000_000: skipped.append(name); continue
+              try: text=p.read_text(encoding='utf-8')
+              except UnicodeError: skipped.append(name); continue
+              scanned+=1
+              for n,line in enumerate(text.splitlines(),1):
+                  for key,pat in rx.items():
+                      if pat.search(line): counts[key]+=1; hits.append((key,name,n,line.strip()[:350]))
+                  for url in re.findall(r'https?://[^\s<>"\']+',line):
+                      try: host=urllib.parse.urlsplit(url).hostname
+                      except ValueError: continue
+                      if host and re.fullmatch(r'[a-zA-Z0-9.-]+',host): hosts[host.lower()]+=1
+          (r/'SOURCE-FINDINGS.tsv').write_text('category\tpath\tline\ttext\n'+'\n'.join('\t'.join([k,p,str(n),v.replace('\t',' ')]) for k,p,n,v in hits)+'\n')
+          (r/'SOURCE-HOSTS.tsv').write_text('host\tliteral_count\n'+'\n'.join(f'{h}\t{c}' for h,c in hosts.most_common())+'\n')
+          (r/'SOURCE-SKIPPED.txt').write_text('\n'.join(skipped)+'\n')
+          report=['Heuristic static source review; not malware verdict or network observation.',f'Tracked source files scanned: {scanned}',f'Skipped large or undecodable: {len(skipped)}',f'Unique literal hosts: {len(hosts)}']+[f'{k}: {counts[k]}' for k in rx]
+          for key in ('dynamic_code','network_listener','build_cache'):
+              report+=['Selected '+key+' locations:']+[f'{p}:{n}' for k,p,n,v in hits if k==key][:15]
+          report+=['Full line evidence: SOURCE-FINDINGS.tsv; literal hosts: SOURCE-HOSTS.tsv.', 'Gradle output cache disabled by CLI; Kotlin cache disabled by system property. No restored dependency cache or signing secrets.']
+          (r/'SOURCE-REVIEW.txt').write_text('\n'.join(report)+'\n'); print('\n'.join(report))
+          PY
+      - name: Inventory settings project and Kotlin build classpaths
+        id: inventory
+        run: |
+          cat > "$RUNNER_TEMP/round23.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+          import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+          def rows = [] as Set
+          def coords = [] as Set
+          def scopeRows = [] as Set
+          def inspect = { String scope, c ->
+              if (c == null || !c.canBeResolved) return
+              def graph = c.incoming.resolutionResult
+              def missing = graph.allDependencies.findAll { it instanceof UnresolvedDependencyResult }
+              if (!missing.isEmpty()) throw new GradleException('Unresolved '+scope+': '+missing)
+              graph.allComponents.each { component ->
+                  def id = component.id
+                  if (id instanceof ModuleComponentIdentifier) {
+                      def coord = "${id.group}:${id.module}:${id.version}".toString()
+                      coords.add(coord)
+                      scopeRows.add(scope+'\t'+coord)
+                  }
+              }
+              c.resolvedConfiguration.resolvedArtifacts.each { a ->
+                  def id = a.id.componentIdentifier
+                  if (id instanceof ModuleComponentIdentifier) {
+                      if (!a.file.isFile()) throw new GradleException('Missing file '+a.file)
+                      rows.add("${id.group}:${id.module}:${id.version}\t${a.file.absolutePath}".toString())
+                  }
+              }
+          }
+          gradle.settingsEvaluated { s -> inspect('settings:classpath', s.buildscript.configurations.findByName('classpath')) }
+          gradle.projectsEvaluated {
+              gradle.rootProject.tasks.register('round23BuildInventory') {
+                  doLast {
+                      gradle.rootProject.allprojects.each { p ->
+                          inspect(p.path+':buildscript', p.buildscript.configurations.findByName('classpath'))
+                          inspect(p.path+':kotlinCompiler', p.configurations.findByName('kotlinCompilerClasspath'))
+                          p.configurations.findAll { it.canBeResolved && (it.name.toLowerCase().contains('compilerpluginclasspath') || it.name.toLowerCase().startsWith('kapt')) }.each { c -> inspect(p.path+':'+c.name,c) }
+                      }
+                      if (rows.isEmpty()) throw new GradleException('Empty build artifact inventory')
+                      def r = new File(gradle.rootProject.projectDir,'review')
+                      new File(r,'BUILD-COORDINATES.txt').text=coords.toList().sort().join('\n')+'\n'
+                      new File(r,'BUILD-SCOPES.tsv').text=scopeRows.toList().sort().join('\n')+'\n'
+                      new File(System.getenv('RUNNER_TEMP'),'round23-files.tsv').text=rows.toList().sort().join('\n')+'\n'
+                  }
+              }
+          }
+          GRADLE
+          set +e
+          bash "$RUNNER_TEMP/round23-retry.sh" review/build-inventory.log "$RUNNER_TEMP/round23-toolchain/gradle-7.5/bin/gradle" -I "$RUNNER_TEMP/round23.gradle" round23BuildInventory --no-daemon --no-build-cache --no-configuration-cache -Dkotlin.caching.enabled=false --console=plain
+          rc=$?
+          set -e
+          tail -n 60 review/build-inventory.log
+          test "$rc" = 0
+          python3 - <<'PY'
+          import os, hashlib
+          from pathlib import Path
+          r=Path('review')
+          coords=set((r/'BUILD-COORDINATES.txt').read_text().splitlines())
+          rows=[]
+          for line in (Path(os.environ['RUNNER_TEMP'])/'round23-files.tsv').read_text().splitlines():
+              coord,p=line.split('\t',1); p=Path(p)
+              assert coord in coords
+              with p.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+              rows.append((digest,coord,p.name))
+          rows=sorted(set(rows))
+          for expected in ['org.jetbrains.kotlin:kotlin-gradle-plugin:1.8.22','org.jetbrains.kotlin:kotlin-compiler-embeddable:1.8.22','com.android.tools:r8:8.8.34']:
+              assert expected in coords, 'Missing expected build dependency: '+expected
+          (r/'BUILD-HASHES.txt').write_text('Observed SHA256  coordinate  filename\n'+'\n'.join('  '.join(x) for x in rows)+'\n')
+          missing=coords-{x[1] for x in rows}
+          (r/'BUILD-COVERAGE.txt').write_text(f'Build coordinates: {len(coords)}\nBuild files: {len(rows)}\nCoordinates without selected files: {len(missing)}\n'+'\n'.join(sorted(missing))+'\n')
+          print((r/'BUILD-COVERAGE.txt').read_text())
+          proposed={'com.google.code.gson:gson':'2.10.1','com.google.guava:guava':'33.7.2-jre','commons-io:commons-io':'2.16.1','org.apache.commons:commons-compress':'1.27.1','org.apache.httpcomponents:httpclient':'4.5.14','org.jdom:jdom2':'2.0.6.1','xerces:xercesImpl':'2.12.2','org.json:json':'20240303'}
+          lines=[]
+          for module,target in proposed.items():
+              actual=sorted(c.rsplit(':',1)[1] for c in coords if c.rsplit(':',1)[0]==module)
+              lines.append(module+' | expected '+target+' | observed '+(', '.join(actual) or 'ABSENT')+' | '+('MATCH' if actual==[target] else 'REVIEW'))
+          (r/'BUILD-REMEDIATION.txt').write_text('\n'.join(lines)+'\nKotlin, Netty, Tink, Protobuf and Bouncy Castle not blindly upgraded; inspect residual advisories.\n')
+          print((r/'BUILD-REMEDIATION.txt').read_text())
+          PY
+      - name: Check build dependency advisories
+        id: osv
+        run: |
+          python3 - <<'PY'
+          import json,urllib.request
+          from pathlib import Path
+          r=Path('review'); coords=(r/'BUILD-COORDINATES.txt').read_text().splitlines(); hits=[]
+          for i in range(0,len(coords),50):
+              group=coords[i:i+50]
+              queries=[{'package':{'ecosystem':'Maven','name':c.rsplit(':',1)[0]},'version':c.rsplit(':',1)[1]} for c in group]
+              req=urllib.request.Request('https://api.osv.dev/v1/querybatch',data=json.dumps({'queries':queries}).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=60) as f: results=json.load(f)['results']
+              assert len(results)==len(group)
+              for c,result in zip(group,results):
+                  assert not result.get('next_page_token'),'Incomplete advisory lookup'
+                  ids=sorted({v['id'] for v in result.get('vulns',[])})
+                  if ids: hits.append(c+' | '+', '.join(ids))
+          report='OSV build classpath lookup COMPLETE\nQueried: '+str(len(coords))+'\nCoordinates with matches: '+str(len(hits))+'\n'+'\n'.join(hits)+'\nMatches require applicability review; not a malware verdict.\n'
+          (r/'BUILD-OSV.txt').write_text(report); print(report)
+          PY
+      - name: Compare fresh canonical repository artifacts
+        id: origins
+        if: always() && steps.inventory.outcome == 'success'
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, hashlib, re, time, urllib.request, urllib.error, urllib.parse
+          from pathlib import Path
+          r=Path('review')
+          rows=[tuple(s.split('  ')) for s in (r/'BUILD-HASHES.txt').read_text().splitlines()[1:]]
+          rows += [('80321a7bb1aad7474efccdaa33566c365ad8e1d41d45dff669aa1339700fc61d','com.eclipsesource.j2v8:j2v8:6.3.4','j2v8-6.3.4.aar'),('ac0f6c1b6ae6625603b8f68bb1dd5b9120115d97f2428e98679bf97c3e520551','org.conscrypt:conscrypt-android:2.10.0','conscrypt-android-2.10.0.aar')]
+          rows=sorted(set(rows))
+          central='https://repo.maven.apache.org/maven2/'; google='https://dl.google.com/dl/android/maven2/'
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  u=urllib.parse.urlsplit(newurl)
+                  if u.scheme!='https' or u.netloc not in {'repo.maven.apache.org','dl.google.com'}: raise ValueError('Unapproved redirect')
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          def compare(row):
+              digest,coord,name=row; g,a,v=coord.split(':')
+              assert re.fullmatch('[0-9a-f]{64}',digest)
+              assert all(re.fullmatch(r'[A-Za-z0-9_.+\-]+',x) and x not in ('.','..') for x in [g,a,v,name])
+              assert all(x not in ('','.','..') for x in g.split('.'))
+              if not name.startswith(a+'-'+v) or not name.endswith(('.jar','.aar','.zip')): return ('UNVERIFIED',coord,name,'noncanonical filename')
+              path=g.replace('.','/')+'/'+a+'/'+v+'/'+name
+              errors=[]
+              for root in ([google,central] if g.startswith(('androidx.','com.android.','com.google.android.')) else [central,google]):
+                  for delay in (0,5,20):
+                      if delay: time.sleep(delay)
+                      try:
+                          req=urllib.request.Request(root+path,headers={'Accept-Encoding':'identity','User-Agent':'SmartTube-build-origin-audit/1.0'})
+                          with urllib.request.build_opener(Redirect()).open(req,timeout=30) as f:
+                              h=hashlib.sha256(); size=0
+                              for chunk in iter(lambda:f.read(1024*1024),b''):
+                                  size+=len(chunk)
+                                  if size>256*1024*1024: raise ValueError('size limit')
+                                  h.update(chunk)
+                              if f.headers.get('Content-Length') and size!=int(f.headers['Content-Length']): raise ValueError('short response')
+                          return ('MATCH' if h.hexdigest()==digest else 'MISMATCH',coord,name,root+path+' | '+h.hexdigest())
+                      except urllib.error.HTTPError as e:
+                          errors.append(str(e.code))
+                          if e.code in (403,404): break
+                      except Exception as e: errors.append(type(e).__name__)
+              return ('UNVERIFIED',coord,name,','.join(errors))
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool: results=list(pool.map(compare,rows))
+          (r/'ORIGIN-COMPARISON.tsv').write_text('status\tcoordinate\tfilename\tdetail\n'+'\n'.join('\t'.join(x) for x in results)+'\n')
+          counts={s:sum(x[0]==s for x in results) for s in ('MATCH','MISMATCH','UNVERIFIED')}
+          engines=[x for x in results if x[1] in ('com.eclipsesource.j2v8:j2v8:6.3.4','org.conscrypt:conscrypt-android:2.10.0')]
+          report='\n'.join([f'{s}: {n}' for s,n in counts.items()]+['Round 21 native input comparison:']+[' | '.join(x[:3]) for x in engines]+['Unverified files require review. Matching bytes are not proof of publisher trust.'])+'\n'
+          (r/'ORIGINS.txt').write_text(report); print(report)
+          assert counts['MISMATCH']==0 and counts['UNVERIFIED']==0,'Repository comparison not complete'
+          assert len(engines)==2 and all(x[0]=='MATCH' for x in engines),'Native provenance comparison incomplete'
+          PY
+      - name: Enforce checked build artifact hashes in a fresh Gradle home
+        id: strictcheck
+        run: |
+          python3 - <<'PY'
+          import collections, re, xml.etree.ElementTree as E
+          from pathlib import Path
+          r=Path('review'); rows=[tuple(x.split('  ')) for x in (r/'BUILD-HASHES.txt').read_text().splitlines()[1:]]
+          verified={(c,n) for status,c,n,detail in (x.split('\t',3) for x in (r/'ORIGIN-COMPARISON.tsv').read_text().splitlines()[1:]) if status=='MATCH'}
+          root=E.Element('verification-metadata',{'xmlns':'https://schema.gradle.org/dependency-verification'})
+          conf=E.SubElement(root,'configuration'); E.SubElement(conf,'verify-metadata').text='false'; E.SubElement(conf,'verify-signatures').text='false'
+          components=E.SubElement(root,'components'); grouped=collections.defaultdict(dict)
+          for digest,coord,name in rows:
+              assert re.fullmatch('[a-f0-9]{64}',digest) and (coord,name) in verified
+              assert name not in grouped[coord] or grouped[coord][name]==digest, 'Conflicting artifact digests'
+              grouped[coord][name]=digest
+          for coord,artifacts in sorted(grouped.items()):
+              group,name,version=coord.split(':'); c=E.SubElement(components,'component',{'group':group,'name':name,'version':version})
+              for file,digest in sorted(artifacts.items()):
+                  a=E.SubElement(c,'artifact',{'name':file}); E.SubElement(a,'sha256',{'value':digest,'origin':'Round 23 fresh canonical repository comparison'})
+          p=Path('gradle/verification-metadata.xml'); assert not p.exists(),'Existing verification metadata requires review; refusing overwrite'
+          E.indent(root); E.ElementTree(root).write(p,encoding='utf-8',xml_declaration=True)
+          (r/'verification-metadata.xml.txt').write_bytes(p.read_bytes())
+          print(f'Prepared strict checksums for {len(rows)} audited build files; POM/module metadata excluded.')
+          PY
+          fresh="$RUNNER_TEMP/round23-strict-home"
+          mkdir -p "$fresh/init.d"
+          cp "$GRADLE_USER_HOME/init.d/round23-build-only.gradle" "$fresh/init.d/"
+          export GRADLE_USER_HOME="$fresh"
+          set +e
+          bash "$RUNNER_TEMP/round23-retry.sh" review/strict-inventory.log "$RUNNER_TEMP/round23-toolchain/gradle-7.5/bin/gradle" -I "$RUNNER_TEMP/round23.gradle" round23BuildInventory --dependency-verification strict --no-daemon --no-build-cache --no-configuration-cache -Dkotlin.caching.enabled=false --console=plain
+          rc=$?
+          set -e
+          tail -n 40 review/strict-inventory.log
+          test "$rc" = 0
+          python3 - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          r=Path('review'); expected={tuple(x.split('  ')) for x in (r/'BUILD-HASHES.txt').read_text().splitlines()[1:]}
+          observed=set()
+          for line in (Path(os.environ['RUNNER_TEMP'])/'round23-files.tsv').read_text().splitlines():
+              coord,path=line.split('\t',1); p=Path(path)
+              with p.open('rb') as f: observed.add((hashlib.file_digest(f,'sha256').hexdigest(),coord,p.name))
+          assert observed==expected, 'Strict replay artifact set differs from audited set'
+          report=f'PASS: strict Gradle checksum replay matched {len(observed)} build files in fresh home.\nPOM/module metadata, local files, SDK/toolchain internals and runtime dependencies outside this audit are not covered.\n'
+          (r/'STRICT-REPLAY.txt').write_text(report); print(report)
+          PY
+      - name: Publish result
+        if: always()
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outcome }}
+          REPLAY: ${{ steps.replay.outcome }}
+          INVENTORY: ${{ steps.inventory.outcome }}
+          OSV: ${{ steps.osv.outcome }}
+          ORIGINS: ${{ steps.origins.outcome }}
+          SOURCECHECK: ${{ steps.sourcecheck.outcome }}
+          STRICTCHECK: ${{ steps.strictcheck.outcome }}
+        run: |
+          mkdir -p review
+          {
+            echo 'SMARTTUBE ROUND 23 RESULT'
+            for key in TOOLCHAIN REPLAY SOURCECHECK INVENTORY OSV ORIGINS STRICTCHECK; do echo "$key: ${!key}"; done
+            for f in source-commit baseline-workflow workflow-commit TOOLCHAIN REPLAY SOURCE-REVIEW BUILD-COVERAGE BUILD-REMEDIATION BUILD-OSV ORIGINS STRICT-REPLAY; do
+              if [ -f "review/$f.txt" ]; then printf '\n%s.txt\n' "$f"; cat "review/$f.txt"; fi
+            done
+            for log in build-inventory strict-inventory; do if [ -f "review/$log.log" ]; then tail -n 30 "review/$log.log"; fi; done
+            echo 'Experimental build-only overrides and static source review; no APK rebuilt. First inventory executes plugins before hash comparison; strict replay is limited to audited build binaries. Residual advisories require review.'
+            echo 'END ROUND 23 REPORT'
+          } | tee review/RESULT.txt
+          cat review/RESULT.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload review
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Round23-Security-Review
+          path: |
+            source/review/*.txt
+            source/review/*.tsv
+            source/review/*.log
+          if-no-files-found: error
+          retention-days: 30
+      - name: Require completed audit stages
+        if: always()
+        run: |
+          test -s review/RESULT.txt
+          for key in TOOLCHAIN REPLAY SOURCECHECK INVENTORY OSV ORIGINS STRICTCHECK; do grep -Fxq "$key: success" review/RESULT.txt; done
+          grep -Fxq 'END ROUND 23 REPORT' review/RESULT.txt
+          echo 'PASS: Round 23 audit completed; review findings before release'
