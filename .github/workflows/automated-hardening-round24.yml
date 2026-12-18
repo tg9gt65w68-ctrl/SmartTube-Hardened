@@ -301,6 +301,25 @@ jobs:
       - name: Enforce verified metadata and perform clean second build
         id: rebuild
         run: |
+          python3 - first <<'GENPY'
+          import hashlib, os, sys, re
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])/'round24-generated'; root.mkdir(exist_ok=True)
+          phase=sys.argv[1]; data={}
+          for p in Path('.').rglob('BuildConfig.java'):
+              if 'build' not in p.parts or 'generated' not in p.parts or not p.is_file(): continue
+              if p.stat().st_size>200000: continue
+              data[p.as_posix()]=p.read_text(errors='replace')
+          import json, difflib
+          (root/(phase+'.json')).write_text(json.dumps(data,sort_keys=True))
+          if phase=='second':
+              a=json.loads((root/'first.json').read_text()); b=data
+              lines=[f'Generated BuildConfig.java: first {len(a)}, second {len(b)}']
+              changed=sorted(k for k in a.keys()|b.keys() if a.get(k)!=b.get(k)); lines.append(f'Changed files: {len(changed)}')
+              for k in changed[:30]:
+                  lines.extend(list(difflib.unified_diff(a.get(k,'').splitlines(),b.get(k,'').splitlines(),fromfile='first '+k,tofile='second '+k,n=2))[:80])
+              Path('review/GENERATED-CODE-DIFFERENCES.txt').write_text('\n'.join(lines)+'\n')
+          GENPY
           python3 - <<'PY'
           import collections, re, xml.etree.ElementTree as E, shutil, os
           from pathlib import Path
@@ -364,6 +383,106 @@ jobs:
           # Record differences and still execute regression tests; final gate requires entry equality.
           if bad: (r/'REPRODUCIBILITY-REVIEW.txt').write_text('REVIEW REQUIRED: APK entry contents differ\n')
           PY
+          python3 - second <<'GENPY'
+          import hashlib, os, sys, re
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])/'round24-generated'; root.mkdir(exist_ok=True)
+          phase=sys.argv[1]; data={}
+          for p in Path('.').rglob('BuildConfig.java'):
+              if 'build' not in p.parts or 'generated' not in p.parts or not p.is_file(): continue
+              if p.stat().st_size>200000: continue
+              data[p.as_posix()]=p.read_text(errors='replace')
+          import json, difflib
+          (root/(phase+'.json')).write_text(json.dumps(data,sort_keys=True))
+          if phase=='second':
+              a=json.loads((root/'first.json').read_text()); b=data
+              lines=[f'Generated BuildConfig.java: first {len(a)}, second {len(b)}']
+              changed=sorted(k for k in a.keys()|b.keys() if a.get(k)!=b.get(k)); lines.append(f'Changed files: {len(changed)}')
+              for k in changed[:30]:
+                  lines.extend(list(difflib.unified_diff(a.get(k,'').splitlines(),b.get(k,'').splitlines(),fromfile='first '+k,tofile='second '+k,n=2))[:80])
+              Path('review/GENERATED-CODE-DIFFERENCES.txt').write_text('\n'.join(lines)+'\n')
+          GENPY
+          python3 - <<'DEXPY'
+          import collections, difflib, hashlib, os, re, shutil, struct, subprocess, zipfile
+          from pathlib import Path
+          r=Path('review'); temp=Path(os.environ['RUNNER_TEMP']); first=temp/'round24-first-apks'
+          work=temp/'round24-dex-diagnostics'; work.mkdir()
+          report=r/'DEX-DIAGNOSTICS.txt'; lines=['DEX difference triage only; not a proof of semantic equivalence.']
+
+          def digest(b): return hashlib.sha256(b).hexdigest()
+          def strings(b):
+              assert b[:4]==b'dex\n' and len(b)>=112,'Unsupported DEX header'
+              n,off=struct.unpack_from('<II',b,56); assert off+4*n<=len(b)
+              out=[]
+              for i in range(n):
+                  pos=struct.unpack_from('<I',b,off+4*i)[0]
+                  for _ in range(5):
+                      byte=b[pos]; pos+=1
+                      if byte<128: break
+                  else: raise ValueError('Invalid string length')
+                  end=b.index(b'\0',pos); out.append(b[pos:end])
+              return collections.Counter(out)
+
+          def shown(b): return repr(b[:240].decode('utf-8','backslashreplace'))+(' [truncated]' if len(b)>240 else '')
+
+          def classes(path):
+              # Keep raw disassembly (including addresses) for triage; hashes are not semantic hashes.
+              text=path.read_text(errors='replace'); blocks=re.split(r'(?m)(?=^Class #\d+\s*[-:]?)',text)
+              out={}
+              for block in blocks:
+                  m=re.search(r"(?m)^\s*Class descriptor\s*:\s*'([^']+)'",block)
+                  if m:
+                      assert m[1] not in out,'Duplicate class descriptor'
+                      out[m[1]]=block
+              assert out,'No class blocks parsed from dexdump'
+              return out
+
+          def compare(a,b,label):
+              lines.append(f'{label}: first SHA256 {digest(a)}; second SHA256 {digest(b)}')
+              x,y=strings(a),strings(b); removed=x-y; added=y-x
+              lines.append(f'String table differences: removed {sum(removed.values())}, added {sum(added.values())}')
+              for prefix,items in [('FIRST ONLY',removed),('SECOND ONLY',added)]:
+                  for item,count in sorted(items.items())[:40]: lines.append(f'  {prefix} {count} {shown(item)}')
+              tag=digest(a+b)[:16]; paths=[]
+              for phase,data in [('first',a),('second',b)]:
+                  dex=work/(tag+'-'+phase+'.dex'); dex.write_bytes(data); out=dex.with_suffix('.dump')
+                  with out.open('w') as f: subprocess.run([str(dexdump),'-d',str(dex)],stdout=f,stderr=subprocess.PIPE,check=True,timeout=120)
+                  paths.append(out)
+              c,d=map(classes,paths); missing=sorted(c.keys()-d.keys()); new=sorted(d.keys()-c.keys()); changed=sorted(k for k in c.keys()&d.keys() if c[k]!=d[k]);
+              lines.append(f'Class descriptors: first {len(c)}, second {len(d)}, removed {len(missing)}, added {len(new)}; raw disassembly blocks changed {len(changed)} (may include offsets/order)')
+              for prefix,items in [('REMOVED CLASS',missing),('ADDED CLASS',new),('CHANGED RAW CLASS',changed)]:
+                  for k in items[:40]: lines.append('  '+prefix+' '+k)
+              # Prioritize classes containing changed strings, then other small blocks.
+              def priority(k):
+                  a,b=c[k],d[k]
+                  return (not any(s.decode('utf-8','ignore') in a+b for s in list(removed)[:40]+list(added)[:40] if s),len(a)+len(b),k)
+              budget=220
+              for k in sorted(changed,key=priority)[:12]:
+                  if budget<=0: break
+                  if len(c[k])+len(d[k])>300000: continue
+                  diff=list(difflib.unified_diff(c[k].splitlines(),d[k].splitlines(),fromfile='first '+k,tofile='second '+k,n=2))
+                  lines.extend(diff[:min(budget,45)]); budget-=min(budget,45)
+              lines.append('Full DEX bytes not uploaded. Raw disassembly difference is not a semantic verdict.')
+
+          dexdump=Path(os.environ['ANDROID_HOME'])/'build-tools/30.0.3/dexdump'; assert dexdump.is_file(),dexdump
+          seen=set(); changes=0
+          try:
+              for p in sorted(first.glob('*.apk')):
+                  with zipfile.ZipFile(p) as a, zipfile.ZipFile(r/p.name) as b:
+                      names=sorted(k for k in set(a.namelist())|set(b.namelist()) if re.fullmatch(r'classes\d*\.dex',k))
+                      for name in names:
+                          if name not in a.namelist() or name not in b.namelist():
+                              lines.append(f'{p.name} {name}: missing in one APK'); changes+=1; continue
+                          x,y=a.read(name),b.read(name)
+                          if x==y: continue
+                          changes+=1; key=(digest(x),digest(y)); lines.append(f'{p.name} {name}: differs')
+                          if key in seen: lines.append('  Same DEX hash pair already analysed'); continue
+                          seen.add(key); compare(x,y,p.name+' '+name)
+              lines.append(f'Changed DEX entries: {changes}; unique changed pairs: {len(seen)}')
+          finally:
+              report.write_text('\n'.join(lines)+'\n')
+              print('\n'.join(lines[:100]))
+          DEXPY
       - name: Record rebuilt source patches
         id: patches
         run: |
@@ -489,8 +608,8 @@ jobs:
           {
             echo 'SMARTTUBE ROUND 24 RESULT'
             for key in TOOLCHAIN REPLAY PREPARE EVIDENCE SOURCECHECK BUILDINVENTORY BUILDOSV RESOLVE VERSIONS COMPILE INSPECT ARTIFACTS DEEP INPUTS ORIGINS REBUILD INSPECT2 REPRODUCE PATCHES RESOLVE2 VERSIONS2 AUDIT POLICY PERMISSIONREVIEW OSV ARTIFACTS2 ENGINECHECK DEEP2 STRICTINPUTS NATIVECHAIN SMOKE DNSSMOKE ANDROIDSMOKE; do echo "$key: ${!key}"; done
-            for f in source-commit workflow-commit baseline-workflow BASELINES TOOLCHAIN REPLAY ROUND24-SCRIPTS BUILD-COVERAGE BUILD-REMEDIATION BUILD-OSV INPUT-DIAGNOSTICS INPUT-BASELINE ORIGINS REPRODUCIBILITY REPRODUCIBILITY-REVIEW STRICT-INPUTS SHA256SUMS ENGINE-CHECK OSV-REPORT OSV-STATUS PERMISSION-APK-CHECK NATIVE-CHAIN-SUMMARY APP-INTEGRATION ANDROID-SMOKE NETWORK-OBSERVATION; do
-              if [ -f "review/$f.txt" ]; then printf '\n%s.txt\n' "$f"; cat "review/$f.txt"; fi
+            for f in source-commit workflow-commit baseline-workflow BASELINES TOOLCHAIN REPLAY ROUND24-SCRIPTS BUILD-COVERAGE BUILD-REMEDIATION BUILD-OSV INPUT-DIAGNOSTICS INPUT-BASELINE ORIGINS REPRODUCIBILITY REPRODUCIBILITY-REVIEW GENERATED-CODE-DIFFERENCES DEX-DIAGNOSTICS STRICT-INPUTS SHA256SUMS ENGINE-CHECK OSV-REPORT OSV-STATUS PERMISSION-APK-CHECK NATIVE-CHAIN-SUMMARY APP-INTEGRATION ANDROID-SMOKE NETWORK-OBSERVATION; do
+              if [ -f "review/$f.txt" ]; then printf '\n%s.txt\n' "$f"; if [ "$f" = DEX-DIAGNOSTICS ]; then head -n 120 "review/$f.txt"; else cat "review/$f.txt"; fi; fi
             done
             if [ -f review/ORIGIN-COMPARISON.tsv ]; then
               printf '\nOfficial Gradle plugin marker verification\n'
