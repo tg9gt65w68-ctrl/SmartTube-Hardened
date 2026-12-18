@@ -286,6 +286,15 @@ jobs:
           new="engines=[x for x in results if (x[1],x[2]) in {('com.eclipsesource.j2v8:j2v8:6.3.4','j2v8-6.3.4.aar'),('org.conscrypt:conscrypt-android:2.10.0','conscrypt-android-2.10.0.aar')}]"
           assert s.count(old)==1
           s=s.replace(old,new)
+          # This exact plugin marker is published by the official Gradle Plugin Portal.
+          old_hosts="if u.scheme!='https' or u.netloc not in {'repo.maven.apache.org','dl.google.com'}: raise ValueError('Unapproved redirect')"
+          new_hosts="if u.scheme!='https' or u.netloc not in ({'repo.maven.apache.org','dl.google.com'} | ({'plugins.gradle.org','plugins-artifacts.gradle.org'} if urllib.parse.urlsplit(req.full_url).netloc in {'plugins.gradle.org','plugins-artifacts.gradle.org'} else set())): raise ValueError('Unapproved redirect')"
+          assert s.count(old_hosts)==1
+          s=s.replace(old_hosts,new_hosts)
+          old_roots="for root in ([google,central] if g.startswith(('androidx.','com.android.','com.google.android.')) else [central,google]):"
+          new_roots="for root in (['https://plugins.gradle.org/m2/'] if (coord,name)==('com.google.protobuf:com.google.protobuf.gradle.plugin:0.9.5','com.google.protobuf.gradle.plugin-0.9.5.pom') else ([google,central] if g.startswith(('androidx.','com.android.','com.google.android.')) else [central,google])):"
+          assert s.count(old_roots)==1
+          s=s.replace(old_roots,new_roots)
           p.with_name('full-origins.sh').write_text(s)
           PY
           bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/full-origins.sh"
@@ -484,6 +493,8 @@ jobs:
               if [ -f "review/$f.txt" ]; then printf '\n%s.txt\n' "$f"; cat "review/$f.txt"; fi
             done
             if [ -f review/ORIGIN-COMPARISON.tsv ]; then
+              printf '\nOfficial Gradle plugin marker verification\n'
+              awk -F '\t' '$2 == "com.google.protobuf:com.google.protobuf.gradle.plugin:0.9.5" && $3 == "com.google.protobuf.gradle.plugin-0.9.5.pom" { print }' review/ORIGIN-COMPARISON.tsv
               printf '\nRepository differences (up to 30 rows)\n'
               awk -F '\t' '$1 == "MISMATCH" || $1 == "UNVERIFIED" { if (++n <= 30) print }' review/ORIGIN-COMPARISON.tsv
             fi
