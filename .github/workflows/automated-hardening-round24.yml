@@ -175,6 +175,23 @@ jobs:
         id: sourcecheck
         run: |
           bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/sourcecheck.sh"
+          python3 - <<'TIMESTAMP_PY'
+          from pathlib import Path
+          import hashlib
+          p=Path('smarttubetv/build.gradle')
+          old='buildConfigField "long", "TIMESTAMP", System.currentTimeMillis() + "L"'
+          # Use the first observed build timestamp of the pinned diagnostic candidate.
+          # Keep this value fixed for this candidate; revise deliberately for a future release.
+          new='buildConfigField "long", "TIMESTAMP", "1797593138751L"'
+          original=p.read_bytes(); before=original.decode('utf-8')
+          assert before.count(old)==1 and new not in before, 'Unexpected TIMESTAMP declaration'
+          after=before.replace(old,new,1).encode('utf-8')
+          p.write_bytes(after)
+          assert p.read_bytes()==after and old.encode() not in after
+          report='\n'.join(['PASS: fixed candidate TIMESTAMP = 1797593138751L', 'File: '+str(p), 'Original SHA256: '+hashlib.sha256(original).hexdigest(), 'Patched SHA256: '+hashlib.sha256(after).hexdigest(), 'Only the build timestamp expression was replaced. Future releases must choose their own fixed timestamp.'])+'\n'
+          Path('review/TIMESTAMP-FIX.txt').write_text(report)
+          print(report)
+          TIMESTAMP_PY
       - name: Inventory build classpaths
         id: buildinventory
         run: |
@@ -483,6 +500,22 @@ jobs:
               report.write_text('\n'.join(lines)+'\n')
               print('\n'.join(lines[:100]))
           DEXPY
+          python3 - <<'TIMESTAMP_CHECK'
+          import json, os, re
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])/'round24-generated'
+          target='smarttubetv/build/generated/source/buildConfig/stfdroid/release/com/liskovsoft/smartyoutubetv2/tv/BuildConfig.java'
+          a=json.loads((root/'first.json').read_text()); b=json.loads((root/'second.json').read_text())
+          expected='1797593138751L'
+          for label,files in [('first',a),('second',b)]:
+              assert target in files, label+': generated BuildConfig missing'
+              values=re.findall(r'public static final long TIMESTAMP\s*=\s*(\d+L)\s*;',files[target])
+              assert values==[expected], label+': unexpected generated TIMESTAMP '+str(values)
+          assert a[target]==b[target], 'Application BuildConfig still differs'
+          msg='PASS: both generated application BuildConfig files match; TIMESTAMP = '+expected
+          with Path('review/TIMESTAMP-FIX.txt').open('a') as f: f.write(msg+'\n')
+          print(msg)
+          TIMESTAMP_CHECK
       - name: Record rebuilt source patches
         id: patches
         run: |
@@ -608,7 +641,7 @@ jobs:
           {
             echo 'SMARTTUBE ROUND 24 RESULT'
             for key in TOOLCHAIN REPLAY PREPARE EVIDENCE SOURCECHECK BUILDINVENTORY BUILDOSV RESOLVE VERSIONS COMPILE INSPECT ARTIFACTS DEEP INPUTS ORIGINS REBUILD INSPECT2 REPRODUCE PATCHES RESOLVE2 VERSIONS2 AUDIT POLICY PERMISSIONREVIEW OSV ARTIFACTS2 ENGINECHECK DEEP2 STRICTINPUTS NATIVECHAIN SMOKE DNSSMOKE ANDROIDSMOKE; do echo "$key: ${!key}"; done
-            for f in source-commit workflow-commit baseline-workflow BASELINES TOOLCHAIN REPLAY ROUND24-SCRIPTS BUILD-COVERAGE BUILD-REMEDIATION BUILD-OSV INPUT-DIAGNOSTICS INPUT-BASELINE ORIGINS REPRODUCIBILITY REPRODUCIBILITY-REVIEW GENERATED-CODE-DIFFERENCES DEX-DIAGNOSTICS STRICT-INPUTS SHA256SUMS ENGINE-CHECK OSV-REPORT OSV-STATUS PERMISSION-APK-CHECK NATIVE-CHAIN-SUMMARY APP-INTEGRATION ANDROID-SMOKE NETWORK-OBSERVATION; do
+            for f in source-commit workflow-commit baseline-workflow BASELINES TOOLCHAIN REPLAY ROUND24-SCRIPTS BUILD-COVERAGE BUILD-REMEDIATION BUILD-OSV INPUT-DIAGNOSTICS INPUT-BASELINE ORIGINS TIMESTAMP-FIX REPRODUCIBILITY REPRODUCIBILITY-REVIEW GENERATED-CODE-DIFFERENCES DEX-DIAGNOSTICS STRICT-INPUTS SHA256SUMS ENGINE-CHECK OSV-REPORT OSV-STATUS PERMISSION-APK-CHECK NATIVE-CHAIN-SUMMARY APP-INTEGRATION ANDROID-SMOKE NETWORK-OBSERVATION; do
               if [ -f "review/$f.txt" ]; then printf '\n%s.txt\n' "$f"; if [ "$f" = DEX-DIAGNOSTICS ]; then head -n 120 "review/$f.txt"; else cat "review/$f.txt"; fi; fi
             done
             if [ -f review/ORIGIN-COMPARISON.tsv ]; then
@@ -641,6 +674,7 @@ jobs:
           for key in TOOLCHAIN REPLAY PREPARE EVIDENCE SOURCECHECK BUILDINVENTORY BUILDOSV RESOLVE VERSIONS COMPILE INSPECT ARTIFACTS DEEP INPUTS ORIGINS REBUILD INSPECT2 REPRODUCE PATCHES RESOLVE2 VERSIONS2 AUDIT POLICY PERMISSIONREVIEW OSV ARTIFACTS2 ENGINECHECK DEEP2 STRICTINPUTS NATIVECHAIN SMOKE DNSSMOKE ANDROIDSMOKE; do grep -Fxq "$key: success" review/RESULT.txt; done
           grep -Fxq 'END ROUND 24 REPORT' review/RESULT.txt
           grep -Fxq 'Entry-content-identical variants: 4/4' review/REPRODUCIBILITY.txt
+          grep -Fxq 'PASS: both generated application BuildConfig files match; TIMESTAMP = 1797593138751L' review/TIMESTAMP-FIX.txt
           grep -Fxq 'COMPLETE' review/OSV-STATUS.txt
           grep -Fxq 'Coordinates with advisory matches: 0' review/OSV-REPORT.txt
           echo 'PASS: Round 24 rebuild evidence complete'
