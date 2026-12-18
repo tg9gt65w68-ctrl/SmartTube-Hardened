@@ -1,0 +1,472 @@
+name: SmartTube Hardening Lab - Round 24 verified rebuild and regression
+'on':
+  workflow_dispatch: null
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    env:
+      CANDIDATE: v044-http412
+    steps:
+      - name: Checkout exact app source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Checkout exact successful Round 21 workflow
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+          persist-credentials: false
+          path: baseline
+      - name: Checkout exact Round 23 audit workflow
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 10ee87c76e5188780f0ccf9911e45b114a1586b3
+          persist-credentials: false
+          path: auditbaseline
+      - name: Set up Java 17 without dependency cache
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify Gradle distribution before execution
+        id: toolchain
+        run: |
+          export GRADLE_USER_HOME="$RUNNER_TEMP/round24-first-home"
+          printf 'GRADLE_USER_HOME=%s\n' "$GRADLE_USER_HOME" >> "$GITHUB_ENV"
+          mkdir -p review "$GRADLE_USER_HOME"
+          test "$(git rev-parse HEAD)" = 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          test "$(git -C ../baseline rev-parse HEAD)" = d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+          git rev-parse HEAD > review/source-commit.txt
+          git submodule status --recursive > review/submodules.txt
+          printf '%s\n' "$GITHUB_SHA" > review/workflow-commit.txt
+          printf '%s\n' d8fd644fc7940784e68819bcc2edf6a2cfd755e3 > review/baseline-workflow.txt
+          zip="$RUNNER_TEMP/gradle-7.5-bin.zip"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 4 --max-time 300 https://services.gradle.org/distributions/gradle-7.5-bin.zip -o "$zip"
+          printf '%s  %s\n' cb87f222c5585bd46838ad4db78463a5c5f3d336e5e2b98dc7c0c586527351c2 "$zip" | sha256sum -c | tee review/TOOLCHAIN.txt
+          unzip -q "$zip" -d "$RUNNER_TEMP/round23-toolchain"
+          echo 'PASS: official Gradle 7.5 distribution checksum verified before execution' >> review/TOOLCHAIN.txt
+          echo 'Wrapper scripts and JAR deliberately not executed' >> review/TOOLCHAIN.txt
+          sha256sum gradle/wrapper/gradle-wrapper.jar >> review/TOOLCHAIN.txt
+          cat gradle/wrapper/gradle-wrapper.properties >> review/TOOLCHAIN.txt
+          java -version 2>> review/TOOLCHAIN.txt
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install "platforms;android-34" "build-tools;30.0.3" "ndk;21.0.6113669"
+      - name: Replay hash checked Round 21 source patches
+        id: replay
+        run: |
+          python3 - <<'PY'
+          import hashlib, re, subprocess, os
+          from pathlib import Path
+          s=Path('../baseline/.github/workflows/automated-hardening-round21.yml').read_text()
+          blocks={}
+          for b in re.split(r'(?m)^      - name: ',s)[1:]:
+              name,_,rest=b.partition('\n')
+              m=re.search(r'(?m)^        run: \|\n((?:^          .*\n|^\n)*)',rest)
+              if m: blocks[name]='\n'.join(x[10:] if x.startswith('          ') else x for x in m[1].splitlines()).rstrip()+'\n'
+          expected={
+              'Apply initial hardening': '5aa8c0cf3fdb1872b88c194b3ecc8d0c3c6838c7fc0d22575bbbc46edb2a3d05',
+              'Select candidate dependencies': 'e2334a6250dee1e02cf9c203f5134c69705cdad8eb99fdf596e0d84e2be5d8ff',
+              'Apply compiler override and OkHttp source migration': '33b9e599d678ef860ae8d760a9d8974b9c58957ee76e32d4c796ac9294fcf7b8',
+              'Apply reviewed TLS and logging corrections': 'e0739215fc1bf76e992a1d6a1f600516fc94fd6658047c573e9e1489bc34b82b',
+              'Protect credential storage and suspend unsafe backups': 'e9c9030a8b6450d48e59c7193b892dfec7e31d02a2a6a2d9f9d0eacb7c216607',
+              'Record source revisions before DNS changes': 'f97aa8ee4b78600b27c1d96865eb2d9a1362bef180ee351011538e7683c7a3c6',
+              'Replace legacy DNSJava resolvers with HTTPS DNS': '5eead3119a5aff94de0e2e7732dc4348de0dfbe626f0d7970af1bf30d902747c',
+              'Remove embedded Cronet networking engine': 'ba7185e3de014eb3130aac251c75e9e445aacb8c56c003ce5763daac8220898a',
+              'Restrict isolated WebView local resource access': '917eef3ee4b9115f8482e263f0ce23ff27471da56968d3907436fa56fbedfdd7',
+              'Restrict selected exported components': '334251280d825207a4067214ff0f07e4fd6a843f8b927ec621f41a6567f73a7b',
+              'Restrict separate browser WebView local access': '63d8cc743d67a94f9227a61c1ea2f147769c9e5903f490482f67c1725cc9d3a8',
+              'Make internal components explicit and remove invalid permission declaration': '1b0f2382a434191fa6b61e34b5389b87e875a87c5e44a2ebb2cbcc579410aaf6',
+              'Remove unnecessary Bluetooth and owner-info access': 'c8ebcd046820ea90cfb4a3d0135c874907ca2c3c3ec0dc6f27cbf5592866630a',
+              'Restrict isolated WebView navigation callbacks and bridge lifetime': 'e924ed7b256ea4712bcfa3dad120ac10163f48771d3e804ecb278b7025d0c2c8',
+              'Resolve exact runtime versions': '8381e603158eba59a4b77644c14e7b3e63fa541ca43631e34b34a9a2e09271b8',
+          }
+          for name,digest in expected.items():
+              assert name in blocks, 'Missing baseline step: '+name
+              assert hashlib.sha256(blocks[name].encode()).hexdigest()==digest, 'Unexpected baseline step hash: '+name
+          for name in expected:
+              if name=='Resolve exact runtime versions': continue
+              print('Replaying '+name,flush=True)
+              subprocess.run(['bash','--noprofile','--norc','-eo','pipefail','-c',blocks[name]],check=True)
+          retry=re.search(r"(?ms)^cat > \"\$RUNNER_TEMP/gradle-rate-limit-retry.sh\" <<'RETRY'\n(.*?)^RETRY$",blocks['Resolve exact runtime versions'])
+          assert retry, 'Missing validated retry script'
+          (Path(os.environ['RUNNER_TEMP'])/'round23-retry.sh').write_text(retry[1])
+          Path('review/REPLAY.txt').write_text('PASS: '+str(len(expected)-1)+' exact Round 21 steps replayed; retry script hash checked\n')
+          PY
+      - name: Prepare pinned replay scripts
+        id: prepare
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, re, subprocess
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])/'round24-scripts'; root.mkdir()
+          def load(path,expected):
+              blocks={}
+              for b in re.split(r'(?m)^      - name: ',Path(path).read_text())[1:]:
+                  name,_,rest=b.partition('\n')
+                  m=re.search(r'(?m)^        run: \|\n((?:^          .*\n|^\n)*)',rest)
+                  if m: blocks[name]='\n'.join(x[10:] if x.startswith('          ') else x for x in m[1].splitlines()).rstrip()+'\n'
+              out={}
+              for key,(name,digest) in expected.items():
+                  s=blocks[name]; assert hashlib.sha256(s.encode()).hexdigest()==digest, name
+                  out[key]=s
+              return out
+          assert subprocess.check_output(['git','-C','../auditbaseline','rev-parse','HEAD'],text=True).strip()=='10ee87c76e5188780f0ccf9911e45b114a1586b3'
+          scripts=load('../baseline/.github/workflows/automated-hardening-round21.yml',{'resolve': ('Resolve exact runtime versions', '8381e603158eba59a4b77644c14e7b3e63fa541ca43631e34b34a9a2e09271b8'), 'versions': ('Verify candidate versions', '16e7c18f51a03dc1c67398a42c0cc9dda7c4183a4bd1527c463c7b483d20402e'), 'compile': ('Build unsigned APK', '5f856df88c7b30dd4023daed514121f691acba79322527f7ac9b6e1844f065b1'), 'inspect': ('Inspect APKs', 'cf3adbab396d7f937209fc49b6fb2fa1c3115237bb2b13a13a5e60a534ff9d81'), 'audit': ('Automated security audit', '79c7f6859fa0ad2d63f8c1989687079cc83273a913025806750960e484c93942'), 'policy': ('Enforce selected manifest and filename policy', 'bd223c92a0d38af9754f328875f33d3a6ee7e44c1dc465626cbb6aa5ebddc8ce'), 'permissionreview': ('Inventory requested permissions and selected permission callers', '47f8720c0f33db0512abbade3f4875eb9a7426e56cd2fe8105a542bdf547eb82'), 'osv': ('Query known runtime advisories', '846f0a16629e8b6b4ff77f79e6c6c58d5d2d0d0945958d68ef2c597b5d1ced6b'), 'artifacts': ('Inventory resolved artifact files (offline)', 'b22c61fb93063628f931e027374f12f5a1a322d2983e898d3f356fa054a562a8'), 'enginecheck': ('Verify upgraded native engine artifacts and ABI coverage', 'bb1e0e674c677983ee677624203fa5966f410dbab9ee85b7189b2a1273dc0892'), 'deep': ('Deep source and native inspection', 'c67b60d0475b38963ae3dbe6eaa46619eaa4bf07703430f71c6ec1c2e848d325'), 'nativechain': ('Trace native build transformations', '9860dd535e90c697ebe76a5778216664913295dc1f1d0204a77c0ccf4b7740ad'), 'smoke': ('Local JVM HTTP compatibility smoke test', '840891eaca79fada6c89812a69a2abfc4b3536eee8fca09f6a17d31c8a23efe3'), 'dnssmoke': ('Probe HTTPS DNS with resolved JVM jars', '543eb9c0637aab5561fc16cc5028d2eec98a267bec0d5012209da23af18c6efa'), 'androidsmoke': ('Android emulator startup, credential and app integration tests', 'ae5499bd5137e1f8de47da341c8700d3761cef201b2591004f19d3c33cb7304b')})
+          scripts.update(load('../auditbaseline/.github/workflows/automated-hardening-round23.yml',{'sourcecheck': ('Inspect security-sensitive source and isolate build cache', 'b4f3556bf36c1f8cdbdfad61fa0e40b3a885e0d4129bf71df337e632f129b8c6'), 'buildinventory': ('Inventory settings project and Kotlin build classpaths', '2a99b49319ebb45657b809aca83cedad3c5245ab6be4e591e622370e73ed274b'), 'buildosv': ('Check build dependency advisories', '980f1c494a9322664ddeccfa5a971e672a6355c1b85b931ec2bb091e0c7389ba'), 'origins': ('Compare fresh canonical repository artifacts', '691794e62fac7cc32e40ba3e3c8613ddb62bb692d972559783c97054e7d876aa')}))
+          for k in ('resolve','compile','artifacts'):
+              assert scripts[k].count('./gradlew')==1
+              scripts[k]=scripts[k].replace('./gradlew','"$RUNNER_TEMP/round24-gradle.sh"')
+          old='"$RUNNER_TEMP/round23-toolchain/gradle-7.5/bin/gradle"'
+          assert scripts['buildinventory'].count(old)==1
+          scripts['buildinventory']=scripts['buildinventory'].replace(old,'"$RUNNER_TEMP/round24-gradle.sh"')
+          old="'"+'$'+'{{ steps.audit.outputs.policy_ok }}'+"'"
+          assert scripts['policy'].count(old)==1
+          scripts['policy']=scripts['policy'].replace(old,'"$AUDIT_POLICY_OK"')
+          s=scripts['androidsmoke']; old='-memory 2048 > "$t/emulator.log"'; assert s.count(old)==1
+          s=s.replace(old,'-memory 2048 -tcpdump "$t/network.pcap" > "$t/emulator.log"')
+          old='> "$t/emulator.log" 2>&1 &\n'; assert s.count(old)==1
+          s=s.replace(old,old+'emu_pid=$!\n'); s+='\n# Observe connected signed-out startup only. No real credentials or playback.\nnet="$PWD/review/NETWORK-OBSERVATION.txt"\nprintf \'%s\\n\' \'30-second connected startup; whole emulator traffic, not app-specific attribution or malware verdict.\' > "$net"\na shell svc wifi enable\na shell svc data enable\nsleep 10\nstart=$(date +%s)\na shell am start -W -n "$component" | tee "$t/connected-launch.txt"\ngrep -q \'Status: ok\' "$t/connected-launch.txt"\nsleep 30\na shell pidof "$pkg" | grep -Eq \'[0-9]\'\na shell am force-stop "$pkg"\nend=$(date +%s)\na emu kill >/dev/null 2>&1 || true\nfor i in $(seq 1 20); do if ! kill -0 "$emu_pid" 2>/dev/null; then break; fi; sleep 1; done\nif command -v tcpdump >/dev/null && test -s "$t/network.pcap"; then\n  tcpdump -nn -tt -r "$t/network.pcap" \'ip or ip6\' > "$t/packets.txt" 2> "$t/tcpdump.log"\n  python3 - "$start" "$end" "$t/packets.txt" "$net" <<\'NETPY\'\nimport sys,re,collections\nstart,end=map(float,sys.argv[1:3]); counts=collections.Counter(); dns=set(); n=0\nfor line in open(sys.argv[3],errors=\'replace\'):\n    m=re.match(r\'(\\d+(?:\\.\\d+)?) IP6? (\\S+) > (\\S+):\',line)\n    if not m or not start<=float(m[1])<=end: continue\n    n+=1; counts[(m[2],m[3])]+=1\n    q=re.search(r\'\\b(?:A|AAAA|HTTPS|SVCB|PTR|TXT|SRV)\\? ([A-Za-z0-9_.-]+)\',line)\n    if q: dns.add(q[1].lower().rstrip(\'.\'))\nwith open(sys.argv[4],\'a\') as f:\n    f.write(f\'Observed IP packets: {n}\\nDNS question names: {len(dns)}\\n\'+\'\\n\'.join(sorted(dns))+\'\\n\')\n    f.write(\'Top socket pairs (whole emulator):\\n\')\n    for (src,dst),count in counts.most_common(30): f.write(f\'{count} {src} > {dst}\\n\')\n    f.write(\'Encrypted DNS/TLS contents not inspected; OS background traffic included. Zero packets does not establish no network access.\\n\')\nNETPY\nelse\n  echo \'INCOMPLETE: tcpdump decoder or capture unavailable\' >> "$net"\nfi\ncat "$net"\n'
+          scripts['androidsmoke']=s
+          for key,s in scripts.items():
+              assert ('$'+'{{') not in s,key
+              (root/(key+'.sh')).write_text(s)
+              subprocess.run(['bash','-n',str(root/(key+'.sh'))],check=True)
+          Path('review/ROUND24-SCRIPTS.txt').write_text(f'PASS: {len(scripts)} pinned scripts checked; Gradle invocation, policy output wiring and connected observation adapted.\n')
+          PY
+          cat > "$RUNNER_TEMP/round24-gradle.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec "$RUNNER_TEMP/round23-toolchain/gradle-7.5/bin/gradle" --no-build-cache --no-configuration-cache -Dkotlin.caching.enabled=false --dependency-verification strict "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/round24-gradle.sh"
+          printf '%s\n' "$CANDIDATE" > review/candidate.txt
+          test ! -e gradle/verification-metadata.xml
+      - name: Retrieve exact baseline evidence
+        id: evidence
+        run: |
+          mkdir -p "$RUNNER_TEMP/round24-evidence/21" "$RUNNER_TEMP/round24-evidence/23"
+          for round in 21 23; do
+            if [ "$round" = 21 ]; then commit=d8fd644fc7940784e68819bcc2edf6a2cfd755e3; artifact=Round21-Review-v044-http412; else commit=10ee87c76e5188780f0ccf9911e45b114a1586b3; artifact=Round23-Security-Review; fi
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "automated-hardening-round$round.yml" --commit "$commit" --status success --limit 20 --json databaseId,headSha,conclusion --jq ".[] | select(.headSha == \"$commit\" and .conclusion == \"success\") | .databaseId" | head -n 1)
+            test -n "$run"
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$RUNNER_TEMP/round24-evidence/$round"
+            grep -Fxq "$commit" "$RUNNER_TEMP/round24-evidence/$round/workflow-commit.txt"
+            grep -Fxq 2cd908706992e3c276a46578c06e7eeeacfaa47a "$RUNNER_TEMP/round24-evidence/$round/source-commit.txt"
+            grep -Fxq "END ROUND $round REPORT" "$RUNNER_TEMP/round24-evidence/$round/RESULT.txt"
+            echo "Round $round run $run verified" >> review/BASELINES.txt
+          done
+          grep -Fxq 'STRICTCHECK: success' "$RUNNER_TEMP/round24-evidence/23/RESULT.txt"
+          grep -Fxq 'ANDROIDSMOKE: success' "$RUNNER_TEMP/round24-evidence/21/RESULT.txt"
+          test -s "$RUNNER_TEMP/round24-evidence/23/BUILD-HASHES.txt"
+          test -s "$RUNNER_TEMP/round24-evidence/21/ARTIFACT-HASHES.txt"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Apply audited build overrides
+        id: sourcecheck
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/sourcecheck.sh"
+      - name: Inventory build classpaths
+        id: buildinventory
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/buildinventory.sh"
+      - name: Recheck build advisories
+        id: buildosv
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/buildosv.sh"
+      - name: Resolve runtime dependencies
+        id: resolve
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/resolve.sh"
+      - name: Verify runtime versions
+        id: versions
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/versions.sh"
+      - name: Compile first unsigned candidate
+        id: compile
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/compile.sh"
+      - name: Inspect first APKs
+        id: inspect
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/inspect.sh"
+      - name: Inventory runtime artifacts
+        id: artifacts
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/artifacts.sh"
+      - name: Hash runtime inputs
+        id: deep
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/deep.sh"
+      - name: Compare baseline and inventory full fresh Maven cache
+        id: inputs
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, re, collections
+          from pathlib import Path
+          r=Path('review'); base=Path(os.environ['RUNNER_TEMP'])/'round24-evidence'
+          def rows(path): return {tuple(x.split('  ')) for x in path.read_text().splitlines()[1:] if x.strip()}
+          build=rows(r/'BUILD-HASHES.txt'); runtime=rows(r/'ARTIFACT-HASHES.txt')
+          assert len(build)==166 and build==rows(base/'23/BUILD-HASHES.txt'),'Build inventory differs from Round 23'
+          assert len(runtime)==113 and runtime==rows(base/'21/ARTIFACT-HASHES.txt'),'Runtime artifact inventory differs from Round 21'
+          assert set((r/'RUNTIME-VERSIONS.txt').read_text().splitlines())==set((base/'21/RUNTIME-VERSIONS.txt').read_text().splitlines()),'Runtime coordinates changed'
+          cache=Path(os.environ['GRADLE_USER_HOME'])/'caches/modules-2/files-2.1'; allrows=set()
+          for p in cache.rglob('*'):
+              if not p.is_file(): continue
+              g,a,v,h,n=p.relative_to(cache).parts
+              assert re.fullmatch(r'[0-9a-f]{40}',h),str(p)
+              with p.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+              allrows.add((digest,g+':'+a+':'+v,n))
+          assert build|runtime <= allrows, 'Audited files not all in fresh cache'
+          assert allrows and len(allrows)<3000,'Unexpected cache inventory size'
+          by=collections.defaultdict(set)
+          for h,c,n in allrows: by[c,n].add(h)
+          assert all(len(v)==1 for v in by.values()),'Multiple hashes for one coordinate/filename'
+          (r/'FULL-INPUT-HASHES.txt').write_text('SHA256  coordinate  filename\n'+'\n'.join('  '.join(x) for x in sorted(allrows))+'\n')
+          (r/'INPUT-BASELINE.txt').write_text(f'PASS: {len(build)} Round 23 build artifacts and {len(runtime)} Round 21 runtime artifacts unchanged.\nFresh Maven cache files to compare: {len(allrows)}\n')
+          print((r/'INPUT-BASELINE.txt').read_text())
+          PY
+      - name: Verify fresh Maven binary and metadata inputs
+        id: origins
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])/'round24-scripts/origins.sh'; s=p.read_text()
+          assert s.count("r/'BUILD-HASHES.txt'")==1
+          s=s.replace("r/'BUILD-HASHES.txt'","r/'FULL-INPUT-HASHES.txt'")
+          assert s.count("('.jar','.aar','.zip')")==1
+          s=s.replace("('.jar','.aar','.zip')","('.jar','.aar','.zip','.pom','.module','.xml','.klib','.apk','.so','.exe')")
+          p.with_name('full-origins.sh').write_text(s)
+          PY
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/full-origins.sh"
+      - name: Enforce verified metadata and perform clean second build
+        id: rebuild
+        run: |
+          python3 - <<'PY'
+          import collections, re, xml.etree.ElementTree as E, shutil, os
+          from pathlib import Path
+          r=Path('review'); rows=[tuple(x.split('  ')) for x in (r/'FULL-INPUT-HASHES.txt').read_text().splitlines()[1:]]
+          verified={(c,n,detail.rsplit(' | ',1)[-1]) for status,c,n,detail in (x.split('\t',3) for x in (r/'ORIGIN-COMPARISON.tsv').read_text().splitlines()[1:]) if status=='MATCH'}
+          root=E.Element('verification-metadata',{'xmlns':'https://schema.gradle.org/dependency-verification'})
+          conf=E.SubElement(root,'configuration'); E.SubElement(conf,'verify-metadata').text='true'; E.SubElement(conf,'verify-signatures').text='false'
+          components=E.SubElement(root,'components'); grouped=collections.defaultdict(dict)
+          for digest,coord,name in rows:
+              assert re.fullmatch('[a-f0-9]{64}',digest) and (coord,name,digest) in verified
+              grouped[coord][name]=digest
+          for coord,artifacts in sorted(grouped.items()):
+              group,name,version=coord.split(':'); c=E.SubElement(components,'component',{'group':group,'name':name,'version':version})
+              for file,digest in sorted(artifacts.items()):
+                  a=E.SubElement(c,'artifact',{'name':file}); E.SubElement(a,'sha256',{'value':digest,'origin':'Round 24 canonical repository comparison'})
+          p=Path('gradle/verification-metadata.xml'); assert not p.exists(); E.indent(root); E.ElementTree(root).write(p,encoding='utf-8',xml_declaration=True)
+          (r/'verification-metadata.xml.txt').write_bytes(p.read_bytes())
+          first=Path(os.environ['RUNNER_TEMP'])/'round24-first-apks'; first.mkdir()
+          for p in r.glob('*.apk'): shutil.move(p,first/p.name)
+          assert len(list(first.glob('*.apk')))==4
+          PY
+          fresh="$RUNNER_TEMP/round24-strict-home"
+          mkdir -p "$fresh/init.d"
+          cp "$GRADLE_USER_HOME/init.d/round23-build-only.gradle" "$fresh/init.d/"
+          export GRADLE_USER_HOME="$fresh"
+          printf 'GRADLE_USER_HOME=%s\n' "$fresh" >> "$GITHUB_ENV"
+          bash "$RUNNER_TEMP/round23-retry.sh" review/strict-clean.log "$RUNNER_TEMP/round24-gradle.sh" clean --no-daemon --console=plain --no-parallel --max-workers=1
+          test ! -d smarttubetv/build/outputs/apk || test -z "$(find smarttubetv/build/outputs/apk -name '*.apk' -print -quit)"
+          bash "$RUNNER_TEMP/round23-retry.sh" review/strict-build.log "$RUNNER_TEMP/round24-gradle.sh" :smarttubetv:assembleStfdroidRelease --rerun-tasks --no-daemon --console=plain --no-parallel --max-workers=1 --stacktrace
+          tail -n 30 review/strict-build.log
+          ! grep -Fq 'Module was compiled with an incompatible version of Kotlin' review/strict-build.log
+      - name: Inspect strict rebuilt APKs
+        id: inspect2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/inspect.sh"
+      - name: Compare unsigned APK reproducibility
+        id: reproduce
+        run: |
+          python3 - <<'PY'
+          import os, hashlib, zipfile
+          from pathlib import Path
+          r=Path('review'); first=Path(os.environ['RUNNER_TEMP'])/'round24-first-apks'
+          def sha(p):
+              with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+          def entries(p):
+              with zipfile.ZipFile(p) as z:
+                  d={}
+                  for i in z.infolist():
+                      assert i.filename not in d, 'Duplicate ZIP entry: '+i.filename
+                      with z.open(i) as f: d[i.filename]=hashlib.file_digest(f,'sha256').hexdigest()
+                  return d
+          names={p.name for p in first.glob('*.apk')}; assert len(names)==4 and names=={p.name for p in r.glob('*.apk')}
+          lines=['Two builds on same runner, separate Gradle homes, clean tasks, strict verification on second. Not independent machine reproducibility.']; bad=0; exact=0
+          for name in sorted(names):
+              a,b=first/name,r/name; same=sha(a)==sha(b); exact+=same
+              x,y=entries(a),entries(b); diff=sorted(k for k in x.keys()|y.keys() if x.get(k)!=y.get(k)); bad+=bool(diff)
+              lines.append(f'{name}: '+('BYTE IDENTICAL' if same else 'ZIP BYTES DIFFER')+f'; changed entry contents: {len(diff)}')
+              lines.extend('  '+k for k in diff)
+          lines += [f'Byte-identical variants: {exact}/4',f'Entry-content-identical variants: {4-bad}/4','Differing ZIP metadata alone is not byte reproducibility.']
+          (r/'REPRODUCIBILITY.txt').write_text('\n'.join(lines)+'\n'); print('\n'.join(lines))
+          # Record differences and still execute regression tests; final gate requires entry equality.
+          if bad: (r/'REPRODUCIBILITY-REVIEW.txt').write_text('REVIEW REQUIRED: APK entry contents differ\n')
+          PY
+      - name: Record rebuilt source patches
+        id: patches
+        run: |
+          git diff > review/security.patch
+          git -C MediaServiceCore diff > review/mediaservice.patch
+          git -C SharedModules diff > review/sharedmodules.patch
+          git -C MediaServiceCore/SharedModules diff > review/mediaservice-sharedmodules.patch
+      - name: Resolve rebuilt runtime
+        id: resolve2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/resolve.sh"
+      - name: Verify rebuilt versions
+        id: versions2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/versions.sh"
+      - name: Audit rebuilt APKs
+        id: audit
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/audit.sh"
+        env:
+          HARDEN_MANIFEST: 'true'
+      - name: Enforce rebuilt security policy
+        id: policy
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/policy.sh"
+        env:
+          AUDIT_POLICY_OK: ${{ steps.audit.outputs.policy_ok }}
+      - name: Review permissions
+        id: permissionreview
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/permissionreview.sh"
+      - name: Check runtime advisories
+        id: osv
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/osv.sh"
+      - name: Inventory strict runtime artifacts
+        id: artifacts2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/artifacts.sh"
+      - name: Verify native engines
+        id: enginecheck
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/enginecheck.sh"
+      - name: Hash rebuilt artifacts
+        id: deep2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/deep.sh"
+      - name: Verify second fresh Gradle input inventory
+        id: strictinputs
+        run: |
+          python3 - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          r=Path('review'); base=Path(os.environ['RUNNER_TEMP'])/'round24-evidence/21'
+          def rows(p): return {tuple(x.split('  ')) for x in p.read_text().splitlines()[1:] if x.strip()}
+          assert rows(r/'ARTIFACT-HASHES.txt')==rows(base/'ARTIFACT-HASHES.txt')
+          expected=rows(r/'FULL-INPUT-HASHES.txt'); observed=set()
+          cache=Path(os.environ['GRADLE_USER_HOME'])/'caches/modules-2/files-2.1'
+          for p in cache.rglob('*'):
+              if p.is_file():
+                  g,a,v,h,n=p.relative_to(cache).parts
+                  with p.open('rb') as f: observed.add((hashlib.file_digest(f,'sha256').hexdigest(),g+':'+a+':'+v,n))
+          assert observed and observed<=expected,'Fresh strict cache includes unverified inputs'
+          assert rows(r/'ARTIFACT-HASHES.txt')<=observed
+          (r/'STRICT-INPUTS.txt').write_text(f'PASS: strict second build; all {len(observed)} observed cache files match verified inputs; runtime artifact hashes unchanged.\n')
+          print((r/'STRICT-INPUTS.txt').read_text())
+          PY
+      - name: Trace native transformations
+        id: nativechain
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/nativechain.sh"
+      - name: JVM HTTP test
+        id: smoke
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/smoke.sh"
+      - name: JVM DNS test
+        id: dnssmoke
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/dnssmoke.sh"
+      - name: Android tests and connected startup
+        id: androidsmoke
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/androidsmoke.sh"
+        timeout-minutes: 45
+      - name: Publish result
+        if: always()
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outcome }}
+          REPLAY: ${{ steps.replay.outcome }}
+          PREPARE: ${{ steps.prepare.outcome }}
+          EVIDENCE: ${{ steps.evidence.outcome }}
+          SOURCECHECK: ${{ steps.sourcecheck.outcome }}
+          BUILDINVENTORY: ${{ steps.buildinventory.outcome }}
+          BUILDOSV: ${{ steps.buildosv.outcome }}
+          RESOLVE: ${{ steps.resolve.outcome }}
+          VERSIONS: ${{ steps.versions.outcome }}
+          COMPILE: ${{ steps.compile.outcome }}
+          INSPECT: ${{ steps.inspect.outcome }}
+          ARTIFACTS: ${{ steps.artifacts.outcome }}
+          DEEP: ${{ steps.deep.outcome }}
+          INPUTS: ${{ steps.inputs.outcome }}
+          ORIGINS: ${{ steps.origins.outcome }}
+          REBUILD: ${{ steps.rebuild.outcome }}
+          INSPECT2: ${{ steps.inspect2.outcome }}
+          REPRODUCE: ${{ steps.reproduce.outcome }}
+          PATCHES: ${{ steps.patches.outcome }}
+          RESOLVE2: ${{ steps.resolve2.outcome }}
+          VERSIONS2: ${{ steps.versions2.outcome }}
+          AUDIT: ${{ steps.audit.outcome }}
+          POLICY: ${{ steps.policy.outcome }}
+          PERMISSIONREVIEW: ${{ steps.permissionreview.outcome }}
+          OSV: ${{ steps.osv.outcome }}
+          ARTIFACTS2: ${{ steps.artifacts2.outcome }}
+          ENGINECHECK: ${{ steps.enginecheck.outcome }}
+          DEEP2: ${{ steps.deep2.outcome }}
+          STRICTINPUTS: ${{ steps.strictinputs.outcome }}
+          NATIVECHAIN: ${{ steps.nativechain.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          DNSSMOKE: ${{ steps.dnssmoke.outcome }}
+          ANDROIDSMOKE: ${{ steps.androidsmoke.outcome }}
+        run: |
+          mkdir -p review
+          {
+            echo 'SMARTTUBE ROUND 24 RESULT'
+            for key in TOOLCHAIN REPLAY PREPARE EVIDENCE SOURCECHECK BUILDINVENTORY BUILDOSV RESOLVE VERSIONS COMPILE INSPECT ARTIFACTS DEEP INPUTS ORIGINS REBUILD INSPECT2 REPRODUCE PATCHES RESOLVE2 VERSIONS2 AUDIT POLICY PERMISSIONREVIEW OSV ARTIFACTS2 ENGINECHECK DEEP2 STRICTINPUTS NATIVECHAIN SMOKE DNSSMOKE ANDROIDSMOKE; do echo "$key: ${!key}"; done
+            for f in source-commit workflow-commit baseline-workflow BASELINES TOOLCHAIN REPLAY ROUND24-SCRIPTS BUILD-COVERAGE BUILD-REMEDIATION BUILD-OSV INPUT-BASELINE ORIGINS REPRODUCIBILITY REPRODUCIBILITY-REVIEW STRICT-INPUTS SHA256SUMS ENGINE-CHECK OSV-REPORT OSV-STATUS PERMISSION-APK-CHECK NATIVE-CHAIN-SUMMARY APP-INTEGRATION ANDROID-SMOKE NETWORK-OBSERVATION; do
+              if [ -f "review/$f.txt" ]; then printf '\n%s.txt\n' "$f"; cat "review/$f.txt"; fi
+            done
+            for log in resolve build strict-clean strict-build artifact-inventory android-smoke; do if [ -f "review/$log.log" ]; then printf '\n%s.log\n' "$log"; tail -n 25 "review/$log.log"; fi; done
+            echo 'Unsigned experimental rebuild; no release APK uploaded. Residual build advisories, network attribution and physical TV playback remain unresolved.'
+            echo 'END ROUND 24 REPORT'
+          } | tee review/RESULT.txt
+          cat review/RESULT.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload review evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Round24-Rebuild-Review
+          path: |
+            source/review/*.txt
+            source/review/*.tsv
+            source/review/*.log
+            source/review/*.patch
+          if-no-files-found: error
+          retention-days: 30
+      - name: Require complete Round 24 evidence
+        if: always()
+        run: |
+          test -s review/RESULT.txt
+          for key in TOOLCHAIN REPLAY PREPARE EVIDENCE SOURCECHECK BUILDINVENTORY BUILDOSV RESOLVE VERSIONS COMPILE INSPECT ARTIFACTS DEEP INPUTS ORIGINS REBUILD INSPECT2 REPRODUCE PATCHES RESOLVE2 VERSIONS2 AUDIT POLICY PERMISSIONREVIEW OSV ARTIFACTS2 ENGINECHECK DEEP2 STRICTINPUTS NATIVECHAIN SMOKE DNSSMOKE ANDROIDSMOKE; do grep -Fxq "$key: success" review/RESULT.txt; done
+          grep -Fxq 'END ROUND 24 REPORT' review/RESULT.txt
+          grep -Fxq 'Entry-content-identical variants: 4/4' review/REPRODUCIBILITY.txt
+          grep -Fxq 'COMPLETE' review/OSV-STATUS.txt
+          grep -Fxq 'Coordinates with advisory matches: 0' review/OSV-REPORT.txt
+          echo 'PASS: Round 24 rebuild evidence complete'
