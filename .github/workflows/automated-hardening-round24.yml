@@ -210,29 +210,64 @@ jobs:
       - name: Compare baseline and inventory full fresh Maven cache
         id: inputs
         run: |
-          python3 - <<'PY'
+          python3 - <<'PY' 2>&1 | tee review/input-verification.log
           import hashlib, os, re, collections
           from pathlib import Path
           r=Path('review'); base=Path(os.environ['RUNNER_TEMP'])/'round24-evidence'
-          def rows(path): return {tuple(x.split('  ')) for x in path.read_text().splitlines()[1:] if x.strip()}
+          log=r/'INPUT-DIAGNOSTICS.txt'
+          def note(msg):
+              print(msg,flush=True)
+              with log.open('a') as f: f.write(msg+'\n')
+          log.write_text('Round 24 baseline and cache checks\n')
+          def require(ok,msg):
+              if not ok:
+                  note('FAIL: '+msg)
+                  raise SystemExit(1)
+              note('PASS: '+msg)
+          def rows(path):
+              result=set()
+              for line in path.read_text().splitlines()[1:]:
+                  if not line.strip(): continue
+                  fields=tuple(line.split('  '))
+                  if len(fields)!=3 or not re.fullmatch(r'[0-9a-f]{64}',fields[0]): require(False,'Invalid inventory row: '+path.name+' '+line)
+                  result.add(fields)
+              return result
+          def compare(label,observed,expected,count=None):
+              if count is not None: require(len(observed)==count and len(expected)==count,f'{label}: expected {count}, observed {len(observed)}, baseline {len(expected)}')
+              for row in sorted(expected-observed): note(label+' missing: '+str(row))
+              for row in sorted(observed-expected): note(label+' unexpected: '+str(row))
+              require(observed==expected,label+' identical to baseline')
           build=rows(r/'BUILD-HASHES.txt'); runtime=rows(r/'ARTIFACT-HASHES.txt')
-          assert len(build)==166 and build==rows(base/'23/BUILD-HASHES.txt'),'Build inventory differs from Round 23'
-          assert len(runtime)==113 and runtime==rows(base/'21/ARTIFACT-HASHES.txt'),'Runtime artifact inventory differs from Round 21'
-          assert set((r/'RUNTIME-VERSIONS.txt').read_text().splitlines())==set((base/'21/RUNTIME-VERSIONS.txt').read_text().splitlines()),'Runtime coordinates changed'
-          cache=Path(os.environ['GRADLE_USER_HOME'])/'caches/modules-2/files-2.1'; allrows=set()
-          for p in cache.rglob('*'):
+          compare('Build artifacts',build,rows(base/'23/BUILD-HASHES.txt'),166)
+          compare('Runtime artifacts',runtime,rows(base/'21/ARTIFACT-HASHES.txt'),113)
+          compare('Runtime coordinates',set((r/'RUNTIME-VERSIONS.txt').read_text().splitlines()),set((base/'21/RUNTIME-VERSIONS.txt').read_text().splitlines()))
+          cache=Path(os.environ['GRADLE_USER_HOME'])/'caches/modules-2/files-2.1'; allrows=set(); short=0
+          require(cache.is_dir(),'Fresh Maven cache exists')
+          for p in sorted(cache.rglob('*')):
               if not p.is_file(): continue
-              g,a,v,h,n=p.relative_to(cache).parts
-              assert re.fullmatch(r'[0-9a-f]{40}',h),str(p)
-              with p.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
-              allrows.add((digest,g+':'+a+':'+v,n))
-          assert build|runtime <= allrows, 'Audited files not all in fresh cache'
-          assert allrows and len(allrows)<3000,'Unexpected cache inventory size'
+              parts=p.relative_to(cache).parts
+              if len(parts)!=5: require(False,'Unexpected cache path: '+str(p.relative_to(cache)))
+              g,a,v,h,n=parts
+              if not re.fullmatch(r'[0-9a-f]{1,40}',h): require(False,'Invalid cache hash directory: '+str(p.relative_to(cache)))
+              with p.open('rb') as f:
+                  sha1=hashlib.sha1(); sha256=hashlib.sha256()
+                  for chunk in iter(lambda:f.read(1024*1024),b''):
+                      sha1.update(chunk); sha256.update(chunk)
+              # Gradle cache directory keys may omit leading zero digits.
+              if sha1.hexdigest()!=h.zfill(40): require(False,'Cache SHA1 directory/content mismatch: '+str(p.relative_to(cache)))
+              short+=len(h)<40
+              allrows.add((sha256.hexdigest(),g+':'+a+':'+v,n))
+          note(f'Cache files: {len(allrows)}; valid short SHA1 directory names: {short}')
+          for row in sorted((build|runtime)-allrows): note('Missing audited cache input: '+str(row))
+          require((build|runtime)<=allrows,'Audited files all present in fresh cache')
+          require(bool(allrows) and len(allrows)<3000,'Cache inventory within bounds')
           by=collections.defaultdict(set)
           for h,c,n in allrows: by[c,n].add(h)
-          assert all(len(v)==1 for v in by.values()),'Multiple hashes for one coordinate/filename'
+          for key,digests in sorted(by.items()):
+              if len(digests)!=1: note('Conflicting hashes: '+str(key)+' '+str(sorted(digests)))
+          require(all(len(v)==1 for v in by.values()),'No conflicting hashes for coordinate/filename')
           (r/'FULL-INPUT-HASHES.txt').write_text('SHA256  coordinate  filename\n'+'\n'.join('  '.join(x) for x in sorted(allrows))+'\n')
-          (r/'INPUT-BASELINE.txt').write_text(f'PASS: {len(build)} Round 23 build artifacts and {len(runtime)} Round 21 runtime artifacts unchanged.\nFresh Maven cache files to compare: {len(allrows)}\n')
+          (r/'INPUT-BASELINE.txt').write_text(f'PASS: {len(build)} Round 23 build artifacts and {len(runtime)} Round 21 runtime artifacts unchanged.\nFresh Maven cache files to compare: {len(allrows)}\nValid short SHA1 directory names: {short}\n')
           print((r/'INPUT-BASELINE.txt').read_text())
           PY
       - name: Verify fresh Maven binary and metadata inputs
@@ -246,6 +281,11 @@ jobs:
           s=s.replace("r/'BUILD-HASHES.txt'","r/'FULL-INPUT-HASHES.txt'")
           assert s.count("('.jar','.aar','.zip')")==1
           s=s.replace("('.jar','.aar','.zip')","('.jar','.aar','.zip','.pom','.module','.xml','.klib','.apk','.so','.exe')")
+          # The original engine check expected exactly two binary rows, not POM/module rows.
+          old="engines=[x for x in results if x[1] in ('com.eclipsesource.j2v8:j2v8:6.3.4','org.conscrypt:conscrypt-android:2.10.0')]"
+          new="engines=[x for x in results if (x[1],x[2]) in {('com.eclipsesource.j2v8:j2v8:6.3.4','j2v8-6.3.4.aar'),('org.conscrypt:conscrypt-android:2.10.0','conscrypt-android-2.10.0.aar')}]"
+          assert s.count(old)==1
+          s=s.replace(old,new)
           p.with_name('full-origins.sh').write_text(s)
           PY
           bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/full-origins.sh"
@@ -440,10 +480,14 @@ jobs:
           {
             echo 'SMARTTUBE ROUND 24 RESULT'
             for key in TOOLCHAIN REPLAY PREPARE EVIDENCE SOURCECHECK BUILDINVENTORY BUILDOSV RESOLVE VERSIONS COMPILE INSPECT ARTIFACTS DEEP INPUTS ORIGINS REBUILD INSPECT2 REPRODUCE PATCHES RESOLVE2 VERSIONS2 AUDIT POLICY PERMISSIONREVIEW OSV ARTIFACTS2 ENGINECHECK DEEP2 STRICTINPUTS NATIVECHAIN SMOKE DNSSMOKE ANDROIDSMOKE; do echo "$key: ${!key}"; done
-            for f in source-commit workflow-commit baseline-workflow BASELINES TOOLCHAIN REPLAY ROUND24-SCRIPTS BUILD-COVERAGE BUILD-REMEDIATION BUILD-OSV INPUT-BASELINE ORIGINS REPRODUCIBILITY REPRODUCIBILITY-REVIEW STRICT-INPUTS SHA256SUMS ENGINE-CHECK OSV-REPORT OSV-STATUS PERMISSION-APK-CHECK NATIVE-CHAIN-SUMMARY APP-INTEGRATION ANDROID-SMOKE NETWORK-OBSERVATION; do
+            for f in source-commit workflow-commit baseline-workflow BASELINES TOOLCHAIN REPLAY ROUND24-SCRIPTS BUILD-COVERAGE BUILD-REMEDIATION BUILD-OSV INPUT-DIAGNOSTICS INPUT-BASELINE ORIGINS REPRODUCIBILITY REPRODUCIBILITY-REVIEW STRICT-INPUTS SHA256SUMS ENGINE-CHECK OSV-REPORT OSV-STATUS PERMISSION-APK-CHECK NATIVE-CHAIN-SUMMARY APP-INTEGRATION ANDROID-SMOKE NETWORK-OBSERVATION; do
               if [ -f "review/$f.txt" ]; then printf '\n%s.txt\n' "$f"; cat "review/$f.txt"; fi
             done
-            for log in resolve build strict-clean strict-build artifact-inventory android-smoke; do if [ -f "review/$log.log" ]; then printf '\n%s.log\n' "$log"; tail -n 25 "review/$log.log"; fi; done
+            if [ -f review/ORIGIN-COMPARISON.tsv ]; then
+              printf '\nRepository differences (up to 30 rows)\n'
+              awk -F '\t' '$1 == "MISMATCH" || $1 == "UNVERIFIED" { if (++n <= 30) print }' review/ORIGIN-COMPARISON.tsv
+            fi
+            for log in input-verification resolve build strict-clean strict-build artifact-inventory android-smoke; do if [ -f "review/$log.log" ]; then printf '\n%s.log\n' "$log"; tail -n 25 "review/$log.log"; fi; done
             echo 'Unsigned experimental rebuild; no release APK uploaded. Residual build advisories, network attribution and physical TV playback remain unresolved.'
             echo 'END ROUND 24 REPORT'
           } | tee review/RESULT.txt
