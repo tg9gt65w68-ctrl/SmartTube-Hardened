@@ -199,6 +199,7 @@ jobs:
           from pathlib import Path
           import base64, hashlib, re, subprocess, xml.etree.ElementTree as ET
           A='{http://schemas.android.com/apk/res/android}'
+          T='{http://schemas.android.com/tools}'
           base=Path('smarttubetv/src'); main=base/'main/AndroidManifest.xml'
           assert main.is_file(), 'Main manifest missing'
           res=base/'main/res'
@@ -555,6 +556,21 @@ jobs:
               app=before.find('application')
               if app is None: continue
               is_main=p==main
+              old_replace=app.get(T+'replace')
+              if is_main:
+                  # Round 21 already defines tools:replace for security attributes.
+                  # Preserve its existing entries; add only the conflicting label.
+                  root_tag=re.search(r'<manifest\b[^>]*>',original)
+                  assert root_tag, 'Missing manifest root'
+                  ns=re.search(r'\bxmlns:tools\s*=\s*(["\'])(.*?)\1',root_tag[0])
+                  if ns:
+                      assert ns[2]=='http://schemas.android.com/tools'
+                  else:
+                      assert old_replace is None, 'Unexpected tools namespace prefix'
+                      original=original[:root_tag.end()-1]+' xmlns:tools="http://schemas.android.com/tools"'+original[root_tag.end()-1:]
+                  assert app.get(T+'selector') is None, 'Unexpected scoped merge marker'
+                  old_items=[x.strip() for x in (old_replace or '').split(',') if x.strip()]
+                  new_replace=old_replace if 'android:label' in old_items else (old_replace+',' if old_replace else '')+'android:label'
               def replacement(m):
                   tag=m.group(0); kind=m.group(1)
                   if kind=='application':
@@ -571,10 +587,23 @@ jobs:
                       matches=list(re.finditer(pat,tag)); assert len(matches)<=1
                       if matches: tag=re.sub(pat,'android:'+k+'="'+value+'"',tag,count=1)
                       else: tag=re.sub(r'(\s*/?>)$',' android:'+k+'="'+value+'"'+r'\1',tag,count=1)
+                  if is_main and kind=='application':
+                      pat=r'\btools:replace\s*=\s*(["\'])(.*?)\1'
+                      matches=list(re.finditer(pat,tag)); assert len(matches)<=1
+                      assert bool(matches)==(old_replace is not None), 'Unexpected merge marker syntax'
+                      if matches: tag=re.sub(pat,lambda _: 'tools:replace="'+new_replace+'"',tag,count=1)
+                      else: tag=re.sub(r'(\s*/?>)$',lambda m: ' tools:replace="'+new_replace+'"'+m[1],tag,count=1)
                   return tag
               changed=re.sub(r'<(application|activity-alias|activity)\b[^>]*>',replacement,original)
               if changed==original: continue
               after=ET.fromstring(changed)
+              if is_main:
+                  new_app=after.find('application')
+                  assert new_app.get(T+'replace')==new_replace, 'Label merge marker not applied'
+                  # Validate all other attributes against the original including earlier merge rules.
+                  if old_replace is None: new_app.attrib.pop(T+'replace')
+                  else: new_app.set(T+'replace',old_replace)
+                  report.append('PASS: application label merge override added; prior tools:replace entries preserved: '+str(old_replace))
               # Validate the full XML tree excluding ONLY explicitly authorised attributes on targeted nodes.
               def canonical(e):
                   a=dict(e.attrib)
@@ -1078,7 +1107,16 @@ jobs:
               printf '\nRepository differences (up to 30 rows)\n'
               awk -F '\t' '$1 == "MISMATCH" || $1 == "UNVERIFIED" { if (++n <= 30) print }' review/ORIGIN-COMPARISON.tsv
             fi
-            for log in input-verification resolve build strict-clean strict-build artifact-inventory android-smoke; do if [ -f "review/$log.log" ]; then printf '\n%s.log\n' "$log"; tail -n 25 "review/$log.log"; fi; done
+            for log in input-verification resolve build strict-clean strict-build artifact-inventory android-smoke; do
+            if [ -f "review/$log.log" ]; then
+              printf '\n%s.log\n' "$log"
+              if [ "$log" = build ] || [ "$log" = strict-build ]; then
+                printf 'Compiler/manifest failure excerpts (if any):\n'
+                grep -in -m 12 -A 5 -E 'FAILED| Error:|error:|What went wrong|Execution failed for task|Manifest merger failed|AAPT.*error' "review/$log.log" || true
+              fi
+              tail -n 25 "review/$log.log"
+            fi
+          done
             echo 'Unsigned Aegis branding rebuild; no APK distributed or signing secrets requested. Existing splash implementation unchanged. Residual build advisories and authentication remain unresolved.'
             echo 'END ROUND 26 BRANDING REPORT'
           } | tee review/RESULT.txt
