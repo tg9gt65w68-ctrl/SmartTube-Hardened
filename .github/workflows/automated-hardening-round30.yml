@@ -1,0 +1,1920 @@
+name: SmartTube Aegis - Round 30 authentication rebuild
+'on':
+  workflow_dispatch: null
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    env:
+      CANDIDATE: v044-http412
+    steps:
+      - name: Checkout exact app source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          submodules: recursive
+          persist-credentials: false
+          path: source
+      - name: Checkout exact successful Round 21 workflow
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+          persist-credentials: false
+          path: baseline
+      - name: Checkout exact Round 23 audit workflow
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 10ee87c76e5188780f0ccf9911e45b114a1586b3
+          persist-credentials: false
+          path: auditbaseline
+      - name: Set up Java 17 without dependency cache
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify Gradle distribution before execution
+        id: toolchain
+        run: |
+          export GRADLE_USER_HOME="$RUNNER_TEMP/round24-first-home"
+          printf 'GRADLE_USER_HOME=%s\n' "$GRADLE_USER_HOME" >> "$GITHUB_ENV"
+          mkdir -p review "$GRADLE_USER_HOME"
+          test "$(git rev-parse HEAD)" = 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          test "$(git -C ../baseline rev-parse HEAD)" = d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+          git rev-parse HEAD > review/source-commit.txt
+          git submodule status --recursive > review/submodules.txt
+          printf '%s\n' "$GITHUB_SHA" > review/workflow-commit.txt
+          printf '%s\n' d8fd644fc7940784e68819bcc2edf6a2cfd755e3 > review/baseline-workflow.txt
+          zip="$RUNNER_TEMP/gradle-7.5-bin.zip"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 4 --max-time 300 https://services.gradle.org/distributions/gradle-7.5-bin.zip -o "$zip"
+          printf '%s  %s\n' cb87f222c5585bd46838ad4db78463a5c5f3d336e5e2b98dc7c0c586527351c2 "$zip" | sha256sum -c | tee review/TOOLCHAIN.txt
+          unzip -q "$zip" -d "$RUNNER_TEMP/round23-toolchain"
+          echo 'PASS: official Gradle 7.5 distribution checksum verified before execution' >> review/TOOLCHAIN.txt
+          echo 'Wrapper scripts and JAR deliberately not executed' >> review/TOOLCHAIN.txt
+          sha256sum gradle/wrapper/gradle-wrapper.jar >> review/TOOLCHAIN.txt
+          cat gradle/wrapper/gradle-wrapper.properties >> review/TOOLCHAIN.txt
+          java -version 2>> review/TOOLCHAIN.txt
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install "platforms;android-34" "build-tools;30.0.3" "ndk;21.0.6113669"
+      - name: Verify exact authentication source revisions
+        run: |
+          test "$(git rev-parse HEAD)" = 2cd908706992e3c276a46578c06e7eeeacfaa47a
+          test "$(git -C ../baseline rev-parse HEAD)" = d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+          test "$(git -C MediaServiceCore rev-parse HEAD)" = ea0e04ad45427eff455eb1f2eb1323c697be4e6a
+          test "$(git -C SharedModules rev-parse HEAD)" = 3ba376dd50714984705314680d9a28a24c06a96d
+          test "$(git -C MediaServiceCore/SharedModules rev-parse HEAD)" = 3ba376dd50714984705314680d9a28a24c06a96d
+          mkdir -p review
+        id: authsource
+      - name: Replay hash checked Round 21 source patches
+        id: replay
+        run: |
+          python3 - <<'PY'
+          import hashlib, re, subprocess, os
+          from pathlib import Path
+          s=Path('../baseline/.github/workflows/automated-hardening-round21.yml').read_text()
+          blocks={}
+          for b in re.split(r'(?m)^      - name: ',s)[1:]:
+              name,_,rest=b.partition('\n')
+              m=re.search(r'(?m)^        run: \|\n((?:^          .*\n|^\n)*)',rest)
+              if m: blocks[name]='\n'.join(x[10:] if x.startswith('          ') else x for x in m[1].splitlines()).rstrip()+'\n'
+          expected={
+              'Apply initial hardening': '5aa8c0cf3fdb1872b88c194b3ecc8d0c3c6838c7fc0d22575bbbc46edb2a3d05',
+              'Select candidate dependencies': 'e2334a6250dee1e02cf9c203f5134c69705cdad8eb99fdf596e0d84e2be5d8ff',
+              'Apply compiler override and OkHttp source migration': '33b9e599d678ef860ae8d760a9d8974b9c58957ee76e32d4c796ac9294fcf7b8',
+              'Apply reviewed TLS and logging corrections': 'e0739215fc1bf76e992a1d6a1f600516fc94fd6658047c573e9e1489bc34b82b',
+              'Protect credential storage and suspend unsafe backups': 'e9c9030a8b6450d48e59c7193b892dfec7e31d02a2a6a2d9f9d0eacb7c216607',
+              'Record source revisions before DNS changes': 'f97aa8ee4b78600b27c1d96865eb2d9a1362bef180ee351011538e7683c7a3c6',
+              'Replace legacy DNSJava resolvers with HTTPS DNS': '5eead3119a5aff94de0e2e7732dc4348de0dfbe626f0d7970af1bf30d902747c',
+              'Remove embedded Cronet networking engine': 'ba7185e3de014eb3130aac251c75e9e445aacb8c56c003ce5763daac8220898a',
+              'Restrict isolated WebView local resource access': '917eef3ee4b9115f8482e263f0ce23ff27471da56968d3907436fa56fbedfdd7',
+              'Restrict selected exported components': '334251280d825207a4067214ff0f07e4fd6a843f8b927ec621f41a6567f73a7b',
+              'Restrict separate browser WebView local access': '63d8cc743d67a94f9227a61c1ea2f147769c9e5903f490482f67c1725cc9d3a8',
+              'Make internal components explicit and remove invalid permission declaration': '1b0f2382a434191fa6b61e34b5389b87e875a87c5e44a2ebb2cbcc579410aaf6',
+              'Remove unnecessary Bluetooth and owner-info access': 'c8ebcd046820ea90cfb4a3d0135c874907ca2c3c3ec0dc6f27cbf5592866630a',
+              'Restrict isolated WebView navigation callbacks and bridge lifetime': 'e924ed7b256ea4712bcfa3dad120ac10163f48771d3e804ecb278b7025d0c2c8',
+              'Resolve exact runtime versions': '8381e603158eba59a4b77644c14e7b3e63fa541ca43631e34b34a9a2e09271b8',
+          }
+          for name,digest in expected.items():
+              assert name in blocks, 'Missing baseline step: '+name
+              assert hashlib.sha256(blocks[name].encode()).hexdigest()==digest, 'Unexpected baseline step hash: '+name
+          for name in expected:
+              if name=='Resolve exact runtime versions': continue
+              print('Replaying '+name,flush=True)
+              subprocess.run(['bash','--noprofile','--norc','-eo','pipefail','-c',blocks[name]],check=True)
+          retry=re.search(r"(?ms)^cat > \"\$RUNNER_TEMP/gradle-rate-limit-retry.sh\" <<'RETRY'\n(.*?)^RETRY$",blocks['Resolve exact runtime versions'])
+          assert retry, 'Missing validated retry script'
+          (Path(os.environ['RUNNER_TEMP'])/'round23-retry.sh').write_text(retry[1])
+          Path('review/REPLAY.txt').write_text('PASS: '+str(len(expected)-1)+' exact Round 21 steps replayed; retry script hash checked\n')
+          PY
+      - name: Inventory authentication and credential source locations
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, re, collections, hashlib, urllib.parse
+          root=Path.cwd()
+          out=root/'auth-review'; out.mkdir()
+          repos={'.':'2cd908706992e3c276a46578c06e7eeeacfaa47a','MediaServiceCore':'ea0e04ad45427eff455eb1f2eb1323c697be4e6a','SharedModules':'3ba376dd50714984705314680d9a28a24c06a96d','MediaServiceCore/SharedModules':'3ba376dd50714984705314680d9a28a24c06a96d'}
+          for repo, expected in repos.items():
+              actual=subprocess.check_output(['git','-C',repo,'rev-parse','HEAD'],text=True).strip()
+              assert actual==expected,(repo,actual)
+          patterns={
+           'oauth_exchange':r'(?i)device[_ ]?code|user[_ ]?code|grant[_ ]?type|oauth2?\.googleapis\.com|accounts\.google\.com|verification[_ ]?(?:url|uri)',
+           'token_lifecycle':r'(?i)refresh[_ ]?token|access[_ ]?token|expires[_ ]?in|\brevok\w*|\bsignOut\b|\blogout\b|\bremoveAccount\b',
+           'credential_store':r'(?i)HardenedCredentialStore|MediaServiceAccountData|OAuth2AccountData|MediaServiceData|KeptTokens|AndroidKeyStore|global_prefs',
+           'auth_header':r'(?i)\bAuthorization\b|\bBearer\b|\bCookieManager\b|\bSet-Cookie\b|\bCookieJar\b',
+           'webview_bridge':r'addJavascriptInterface|removeJavascriptInterface|@JavascriptInterface|addWebMessageListener|loadDataWithBaseURL|shouldOverrideUrlLoading|shouldInterceptRequest|onReceivedSslError|setAllowFileAccess|setAllowContentAccess|setMixedContentMode',
+           'tls_override':r'HostnameVerifier|X509TrustManager|checkServerTrusted|onReceivedSslError|SslErrorHandler|sslSocketFactory\(',
+           'sensitive_log':r'(?i)\b(?:Log|Logger|Timber|System\.out)\s*\.\s*\w+\s*\(.*(?:token|cookie|authorization|password|credential|deviceCode|accountData)',
+           'backup_export':r'(?i)allowBackup|fullBackupContent|dataExtractionRules|BackupReceiverActivity|backup.*(?:prefs|account|credential)|export.*(?:prefs|account|credential)',
+          }
+          rx={k:re.compile(v) for k,v in patterns.items()}
+          # Candidate names and actual match locations, rather than assuming a specific implementation.
+          priority=re.compile(r'(?i)(oauth|sign.?in|sign.?out|account(?:manager|data|service|prefs)|credential|kepttokens|globalpreferences|mediaservicedata|sharedpreferencesbase|potokenwebview|webbrowserfragment|okhttpcommons|backupandrestore)')
+          counts=collections.Counter(); files_by_cat=collections.defaultdict(set); hosts=collections.Counter(); hits=[]; selected=[]; skipped=[]; scanned=0
+          paths=set(subprocess.check_output(['git','ls-files','--recurse-submodules','-z']).decode().split('\0'))
+          # The helper was newly created by the reviewed replay; it need not be tracked yet.
+          for base in ('SharedModules','MediaServiceCore/SharedModules'):
+              paths.update(str(p) for p in Path(base).rglob('HardenedCredentialStore.java') if p.is_file())
+          for name in sorted(paths):
+              p=Path(name)
+              if not name or not p.is_file() or p.is_symlink() or p.suffix.lower() not in {'.java','.kt','.xml','.js','.html'}: continue
+              if any(part.lower() in {'test','tests','androidtest','testutils','testutils_robolectric','demos','demo','samples'} for part in p.parts): continue
+              if '/src/main/' not in '/'+name and p.name!='AndroidManifest.xml': continue
+              if p.stat().st_size>2_000_000: skipped.append(name); continue
+              try: src=p.read_text(encoding='utf-8')
+              except UnicodeError: skipped.append(name); continue
+              scanned+=1
+              local=collections.Counter()
+              for n,line in enumerate(src.splitlines(),1):
+                  found=[k for k,v in rx.items() if v.search(line)]
+                  for k in found:
+                      counts[k]+=1; local[k]+=1; files_by_cat[k].add(name); hits.append(f'{k}\t{name}\t{n}')
+                  if found or priority.search(p.stem):
+                      for url in re.findall(r'https?://[^\s<>"\']+',line):
+                          try: host=urllib.parse.urlsplit(url).hostname
+                          except ValueError: continue
+                          if host and re.fullmatch(r'[a-zA-Z0-9.-]+',host): hosts[host.lower()]+=1
+              if local and (priority.search(p.stem) or local['oauth_exchange'] or local['credential_store'] or local['sensitive_log'] or local['webview_bridge']):
+                  selected.append((name,local,hashlib.sha256(p.read_bytes()).hexdigest()))
+          # No raw source values, cookies, OAuth client constants, or device data in reports.
+          (out/'AUTH-LOCATIONS.tsv').write_text('category\tfile\tline\n'+'\n'.join(hits)+'\n')
+          (out/'AUTH-HOSTS.tsv').write_text('literal_host\toccurrences\n'+'\n'.join(f'{h}\t{n}' for h,n in hosts.most_common())+'\n')
+          (out/'AUTH-FILES.tsv').write_text('path\tsha256\tmatched_categories\n'+'\n'.join(f'{p}\t{h}\t'+','.join(f'{k}:{v}' for k,v in sorted(c.items())) for p,c,h in selected)+'\n')
+          (out/'SKIPPED.txt').write_text('\n'.join(skipped)+'\n')
+          report=['SMARTTUBE AEGIS ROUND 27 AUTHENTICATION SOURCE INVENTORY', 'PASS: pinned source and submodule revisions verified; Round 21 patch replay completed.', 'Scope: reconstructed RC2 security-relevant source; branding/build-only steps omitted. No APK equivalence assertion.',f'Production source files scanned: {scanned}',f'Skipped oversized or undecodable files: {len(skipped)}',f'Prioritised files: {len(selected)}','', 'HEURISTIC MATCHES (not vulnerability counts)']
+          report += [f'{k}: {counts[k]} locations in {len(files_by_cat[k])} files' for k in rx]
+          report += ['','PRIORITY IMPLEMENTATIONS']
+          report += [f'{p} | '+','.join(f'{k}:{v}' for k,v in sorted(c.items())) for p,c,h in selected if priority.search(Path(p).stem)]
+          report += ['','OAUTH/WEBVIEW/TOKEN-RELATED LITERAL HOSTS (not observed traffic)']+[f'{h}: {n}' for h,n in hosts.most_common(35)]
+          report += ['','NEXT: inspect exact source implementations at indexed locations; trace token issuance, persistence, refresh and clearing; validate with synthetic tests.', 'No live login, app build, signing key, token values or device data collected.', 'Static matches neither establish vulnerabilities nor prove authentication safety.', 'END ROUND 27 REPORT']
+          (out/'RESULT.txt').write_text('\n'.join(report)+'\n')
+          print('\n'.join(report))
+          PY
+        id: authinventory
+      - name: Verify Round 27 evidence and export redacted implementation source
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, re, shutil, subprocess, urllib.parse
+          from pathlib import Path, PurePosixPath
+          from collections import Counter
+          import xml.etree.ElementTree as ET
+
+          root=Path.cwd()
+          inv=root/'auth-review'
+          out=root/'round28-review'
+          out.mkdir()
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          expected={
+              'AUTH-FILES.tsv':'86779447277962332b582554049c2579e712df28a4733158d24b7f7fb7c49cbf',
+              'AUTH-LOCATIONS.tsv':'abfe2f97873c0bf9a947ad5be08cda1ad207e1c9552c8997a400695acf1cf34b',
+              'AUTH-HOSTS.tsv':'7d1ca87632ec536390f470ba7577b651ddc4843878cfcaf1933ceae66aa628cd',
+          }
+          for name,digest in expected.items():
+              if sha((inv/name).read_bytes())!=digest:
+                  raise SystemExit('Round 27 inventory changed: '+name)
+              shutil.copyfile(inv/name,out/name)
+          def rows(name):
+              with (inv/name).open(encoding='utf-8',newline='') as f:
+                  return list(csv.DictReader(f,delimiter='\t'))
+          file_rows=rows('AUTH-FILES.tsv')
+          loc_rows=rows('AUTH-LOCATIONS.tsv')
+          assert len(file_rows)==73 and len(loc_rows)==733
+          indexed={r['path']:r['sha256'] for r in file_rows}
+          assert len(indexed)==73
+          tracked=set(subprocess.check_output(['git','ls-files','--recurse-submodules','-z']).decode().split('\0'))
+          generated={
+              'SharedModules/sharedutils/src/main/java/com/liskovsoft/sharedutils/prefs/HardenedCredentialStore.java',
+              'MediaServiceCore/SharedModules/sharedutils/src/main/java/com/liskovsoft/sharedutils/prefs/HardenedCredentialStore.java',
+          }
+          def checked(name):
+              p=PurePosixPath(name)
+              assert not p.is_absolute() and '..' not in p.parts and name in tracked|generated, 'Unexpected path'
+              f=root/name
+              assert f.is_file() and not f.is_symlink() and f.resolve().is_relative_to(root), 'Missing or unsafe path: '+name
+              assert f.stat().st_size<=2_000_000, 'Source too large: '+name
+              return f
+          for name,digest in indexed.items():
+              if sha(checked(name).read_bytes())!=digest:
+                  raise SystemExit('Round 27 source hash mismatch: '+name)
+
+          # Include every indexed source file, plus closely related production implementations.
+          support={
+              'RetrofitOkHttpHelper','NetworkHelpers','WebBrowserFragment',
+              'BackupAndRestoreManager','BackupAndRestoreHelper','BackupReceiverActivity',
+              'SharedPreferencesHelper','Log','Logger','RendererGoneClient',
+              'AccountData','OAuth2AccountData','MediaServiceAccountData',
+              'PoTokenProvider','GlobalPreferences','HardenedCredentialStore',
+              'AccountSettingsPresenter','ServiceHelper','JavaScriptUtil',
+              'PublicDnsResolver','DohProviders','HttpClient','HTTPClient'
+          }
+          paths=set(indexed)|{r['file'] for r in loc_rows}
+          for name in tracked:
+              p=PurePosixPath(name)
+              if p.suffix not in {'.java','.kt'} or '/src/main/' not in '/'+name: continue
+              if any(part.lower() in {'test','tests','androidtest','testutils','testutils_robolectric','demos','demo','samples'} for part in p.parts): continue
+              if p.stem in support or '/googleapi/oauth2/' in name or '/youtubeapi/auth/' in name:
+                  paths.add(name)
+          assert 102<=len(paths)<=250, 'Unexpected source set size'
+          # Explicitly permitted non-secret protocol words. All other string literal
+          # bodies and comments are removed, including Kotlin interpolation contents.
+          safe={
+              'Authorization','authorization','Bearer','Bearer ','Cookie','Set-Cookie',
+              'Content-Type','application/json','application/x-www-form-urlencoded',
+              'access_token','refresh_token','expires_in','token_type','token',
+              'device_code','user_code','grant_type','client_id','client_secret',
+              'verification_url','verification_uri','scope','error','error_description',
+              'authorization_pending','slow_down','expired_token','access_denied',
+              'invalid_grant','invalid_token','urn:ietf:params:oauth:grant-type:device_code',
+              'AES','AES/GCM/NoPadding','AndroidKeyStore','TLS','TLSv1.2','TLSv1.3',
+              'http','https','http://','https://','GET','POST','PUT','DELETE',
+              'localhost','127.0.0.1','about:blank','true','false',''
+          }
+          hosts={r['literal_host'] for r in rows('AUTH-HOSTS.tsv')}
+          literal_ids={}
+          def marker(raw):
+              if raw not in literal_ids:
+                  literal_ids[raw]=len(literal_ids)+1
+              return 'REDACTED_LITERAL_%04d'%literal_ids[raw]
+          def redact(src,kotlin):
+              # Lexical redactor for Java/Kotlin. Fail closed on unclosed literals/comments.
+              # Literal IDs are local opaque labels, not hashes of sensitive values.
+              n=len(src)
+              def block(i):
+                  j=i+2; depth=1
+                  while j<n:
+                      if kotlin and src.startswith('/*',j): depth+=1; j+=2
+                      elif src.startswith('*/',j):
+                          depth-=1; j+=2
+                          if not depth:return j
+                      else:j+=1
+                  raise ValueError('unterminated block comment')
+              def line(i):
+                  j=src.find('\n',i)
+                  return n if j<0 else j
+              def template(i):
+                  # Skip Kotlin ${...} expressions, including nested string literals.
+                  j=i; depth=1
+                  while j<n:
+                      if src.startswith('//',j):j=line(j)
+                      elif src.startswith('/*',j):j=block(j)
+                      elif src[j] in "\"'":j=literal(j)
+                      elif src[j]=='{':depth+=1;j+=1
+                      elif src[j]=='}':
+                          depth-=1;j+=1
+                          if not depth:return j
+                      else:j+=1
+                  raise ValueError('unterminated template')
+              def literal(i):
+                  quote=src[i]
+                  q='"""' if src.startswith('"""',i) else quote
+                  j=i+len(q)
+                  while j<n:
+                      if src.startswith(q,j):return j+len(q)
+                      if q!='"""' and src[j]=='\\':j+=2;continue
+                      if kotlin and quote=='"' and src.startswith('${',j):
+                          j=template(j+2);continue
+                      if len(q)==1 and src[j]=='\n':
+                          raise ValueError('newline in ordinary literal')
+                      j+=1
+                  raise ValueError('unterminated literal')
+              def masked(raw):
+                  q='"""' if raw.startswith('"""') else raw[0]
+                  inner=raw[len(q):-len(q)]
+                  if q=='"' and inner in safe:return raw
+                  # Keep only the previously inventoried literal HTTP scheme and host.
+                  # Paths, query strings, fragments, userinfo and port are never copied.
+                  prefix=''
+                  if inner.startswith(('https://','http://')):
+                      try:
+                          u=urllib.parse.urlsplit(inner)
+                          if u.hostname in hosts:
+                              prefix=u.scheme+'://'+u.hostname+'/'
+                      except ValueError:pass
+                  return q+prefix+marker(raw)+'\n'*raw.count('\n')+q
+              chunks=[];i=0
+              while i<n:
+                  if src.startswith('//',i):
+                      j=line(i);chunks.append('// [comment omitted]');i=j
+                  elif src.startswith('/*',i):
+                      j=block(i);chunks.append('/* [comment omitted]'+ '\n'*src[i:j].count('\n')+'*/');i=j
+                  elif src[i] in "\"'":
+                      j=literal(i);chunks.append(masked(src[i:j]));i=j
+                  else:
+                      chunks.append(src[i]);i+=1
+              result=''.join(chunks)
+              assert result.count('\n')==src.count('\n'), 'Line number preservation failed'
+              return result
+
+          # Emit only security-relevant manifest attributes, rather than arbitrary XML values.
+          android='{http://schemas.android.com/apk/res/android}'
+          def manifest_summary(raw):
+              tree=ET.fromstring(raw)
+              attrs=('allowBackup','fullBackupContent','dataExtractionRules','usesCleartextTraffic',
+                     'networkSecurityConfig','debuggable','exported','permission','readPermission','writePermission')
+              result=[]
+              for e in tree.iter():
+                  tag=e.tag.rsplit('}',1)[-1]
+                  if tag not in {'application','activity','activity-alias','receiver','service','provider','uses-permission'}:continue
+                  values={}
+                  name=e.get(android+'name','')
+                  if name and re.fullmatch(r'[A-Za-z0-9_.$]+',name):values['name']=name
+                  for k in attrs:
+                      v=e.get(android+k)
+                      if v is not None:
+                          values[k]=v if v in {'true','false'} or re.fullmatch(r'@[A-Za-z0-9_/]+|[A-Za-z0-9_.$]+',v) else '[value omitted]'
+                  if values:result.append({'tag':tag,**values})
+              return json.dumps(result,indent=2)+'\n'
+
+          def self_test():
+              x='val a = "synthetic-secret" // synthetic-comment\nval b = "https://www.youtube.com/private?secret=synthetic-url"\nval c = "prefix ${foo("synthetic-nested")}"\nval d = """synthetic-multiline\nsecret-end"""\n'
+              result=redact(x,True)
+              assert 'synthetic-' not in result and 'secret-end' not in result
+              assert result.count('\n')==x.count('\n')
+              assert 'https://www.youtube.com/' in result
+              assert redact('String x = "Authorization";',False)=='String x = "Authorization";'
+              try:redact('String x = "synthetic-unclosed',False)
+              except ValueError:pass
+              else:raise AssertionError('redactor accepted malformed literal')
+              literal_ids.clear()
+          self_test()
+          evidence=[]
+          skipped=[]
+          raw_bytes=0
+          for name in sorted(paths):
+              f=checked(name)
+              raw=f.read_bytes()
+              digest=sha(raw)
+              reason='Round27-priority' if name in indexed else ('Round27-location' if any(r['file']==name for r in loc_rows) else 'support')
+              if f.suffix in {'.java','.kt'}:
+                  try:
+                      data=redact(raw.decode('utf-8'),f.suffix=='.kt')
+                  except (ValueError,UnicodeError,RecursionError,AssertionError):
+                      # Never fall back to exporting raw code.
+                      skipped.append((name,'lexical redaction could not safely finish'))
+                      evidence.append((name,digest,reason,'OMITTED',''))
+                      continue
+                  dest=out/'SOURCE'/Path(name+'.redacted.txt')
+              elif f.name=='AndroidManifest.xml':
+                  try:data=manifest_summary(raw)
+                  except ET.ParseError:
+                      skipped.append((name,'manifest parsing failed'))
+                      evidence.append((name,digest,reason,'OMITTED',''))
+                      continue
+                  dest=out/'MANIFEST'/Path(name+'.attributes.json')
+              else:
+                  skipped.append((name,'non-code resource; indexed but not exported'))
+                  evidence.append((name,digest,reason,'OMITTED',''))
+                  continue
+              dest.parent.mkdir(parents=True,exist_ok=True)
+              dest.write_text(data,encoding='utf-8')
+              raw_bytes+=dest.stat().st_size
+              evidence.append((name,digest,reason,'EXPORTED',sha(dest.read_bytes())))
+          assert raw_bytes<=12_000_000, 'Evidence size exceeded bound'
+          with (out/'SOURCE-EVIDENCE.tsv').open('w',encoding='utf-8',newline='') as f:
+              writer=csv.writer(f,delimiter='\t',lineterminator='\n')
+              writer.writerow(['path','original_sha256','selection','status','export_sha256'])
+              writer.writerows(evidence)
+          with (out/'OMITTED.tsv').open('w',encoding='utf-8',newline='') as f:
+              writer=csv.writer(f,delimiter='\t',lineterminator='\n')
+              writer.writerow(['path','reason']);writer.writerows(skipped)
+          counts=Counter(r[3] for r in evidence)
+          report=[
+              'SMARTTUBE AEGIS ROUND 28 AUTHENTICATION SOURCE EVIDENCE',
+              'PASS: all three Round 27 indexes byte-identical to uploaded evidence.',
+              'PASS: all 73 priority source file hashes verified.',
+              'PASS: synthetic redaction checks.',
+              f'Indexed match rows: {len(loc_rows)}',
+              f'Source evidence paths: {len(paths)}',
+              f'Exported source/manifest files: {counts["EXPORTED"]}',
+              f'Omitted files: {counts["OMITTED"]}',
+              f'Redacted evidence bytes: {raw_bytes}',
+              '',
+              'Scope: source review only. No APK built, no Google login, no account or device data, no signing secrets requested.',
+              'The Java/Kotlin exports preserve line counts, replace comments and most quoted text, and retain a fixed allowlist of protocol words.',
+              'Literal IDs are opaque within this run. Known literal URL hosts may be retained; paths and queries are omitted.',
+              'Manifest exports contain selected security attributes only; original source hashes are recorded.',
+              'Redaction is a precaution, not a general secret scanner. Treat the artifact as private.',
+              'No raw source fallback. Omitted or redacted code can limit findings; this is not a security verdict or APK equivalence proof.',
+              'NEXT: manual token-flow and bridge review, then narrowly scoped fixes and synthetic tests as warranted.',
+              'END ROUND 28 REPORT'
+          ]
+          (out/'RESULT.txt').write_text('\n'.join(report)+'\n',encoding='utf-8')
+          print('\n'.join(report))
+          PY
+        id: authevidence
+      - name: Apply verified first authentication hardening and run isolated tests
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import csv, hashlib, re, subprocess, tempfile, json, urllib.parse
+          root=Path.cwd()
+          evidence=root/'round28-review'
+          out=root/'round29-review';out.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def load(n):return list(csv.DictReader((evidence/n).open(encoding='utf-8'),delimiter='\t'))
+          # Independently pinned by the Round 28 artifact received for review.
+          assert sha((evidence/'SOURCE-EVIDENCE.tsv').read_bytes()) == '73bcd3b251cdd2c44e2e9da700beded6d2358eb3f59d328fa074fca8eb331f49', 'Round 28 evidence differs'
+          rows=load('SOURCE-EVIDENCE.tsv')
+          assert len(rows)==116
+          for r in rows:
+              assert sha(Path(r['path']).read_bytes())==r['original_sha256'], 'Original source hash changed: '+r['path']
+          print('PASS: all 116 Round 28 source evidence hashes verified')
+          files={r['path']:r['original_sha256'] for r in rows}
+          def unique(suffix):
+              paths=[p for p in files if p.endswith('/'+suffix)]
+              assert len(paths)==1, 'Unexpected target count: '+suffix
+              return paths[0]
+          def read(p):
+              return Path(p).read_text(encoding='utf-8')
+          def replace_one(s,old,new,label):
+              assert s.count(old)==1, 'Unexpected anchor: '+label
+              return s.replace(old,new,1)
+          def sub_one(s,pattern,new,label):
+              s,n=re.subn(pattern,lambda m:new(m) if callable(new) else new,s,count=1,flags=re.M)
+              assert n==1, 'Missing anchor: '+label
+              return s
+          changes={}
+          def put(p,s,description):
+              assert p in files and p not in changes
+              assert sha(Path(p).read_bytes())==files[p]
+              # Preserve CRLF convention in original files.
+              old=Path(p).read_bytes()
+              if b'\r\n' in old:
+                  s=s.replace('\n','\r\n')
+              data=s.encode('utf-8')
+              assert data!=old
+              changes[p]=(data,description)
+          # 1. Replace risky error-message construction in all three device-code flows.
+          services=[unique('oauth2/OAuth2Service.java'),unique('auth/V1/AuthService.java'),unique('auth/V2/AuthService.java')]
+          for p in services:
+              s=read(p)
+              s=sub_one(s,r'(?s)String msg = String\.format\(.*?\n\s*deviceCode,.*?\n\s*tokenResult[^;]*?\);',
+                  'String msg = "Sign-in could not be completed. Please try again.";',p+': terminal error')
+              # Scope safe error handling to UserCode/AccessToken methods, not account listing or playback.
+              s,n=re.subn(r'(Call<(?:UserCode|AccessToken)> wrapper = [\s\S]*?;\s*)return RetrofitHelper\.(getWithErrors|get)\(wrapper\);',
+                lambda m:m[1]+'return RetrofitHelper.getForAuthentication(wrapper, '+('true' if m[2]=='getWithErrors' else 'false')+');',s)
+              assert n==(3 if p.endswith('/OAuth2Service.java') else 4), 'Unexpected auth call count: '+p
+              put(p,s,'Credential-safe device-code failure and scoped auth transport errors')
+          # 2. Authentication-only response path. General Retrofit error behavior untouched.
+          p=unique('RetrofitHelper.java')
+          s=read(p)
+          method='''    public static <T> T getForAuthentication(Call<T> wrapper, boolean withErrors) {
+                  final Response<T> response;
+                  try {
+                      response = wrapper.execute();
+                  } catch (ConnectException e) {
+                      return null;
+                  } catch (IOException | RuntimeException e) {
+                      throw new IllegalStateException("Authentication request failed.");
+                  }
+                  if (response == null) return null;
+                  if (response.isSuccessful()) return response.body();
+                  ResponseBody errorBody = response.errorBody();
+                  if (errorBody != null) errorBody.close();
+                  int code = response.code();
+                  if (withErrors && (code == 400 || code == 401 || code == 403 || code == 428)) {
+                      throw new IllegalStateException("Authentication request rejected (HTTP " + code + ").");
+                  }
+                  return null;
+              }
+
+          '''
+          s=replace_one(s,'    public static <T> Headers getHeaders(Call<T> wrapper) {',method+'    public static <T> Headers getHeaders(Call<T> wrapper) {',p)
+          put(p,s,'Authentication response handler does not expose exception text or server error body')
+          # 3. Ensure sign-in UI cannot display/log arbitrary exception text.
+          for basename in ('GoogleSignInPresenter.java','YTSignInPresenter.java'):
+              p=unique(basename);s=read(p)
+              s=sub_one(s,r'Log\.e\(TAG,\s*"(?:\\.|[^"\\])*",\s*error\.getMessage\(\)\);',
+                        'Log.e(TAG, "Sign-in failed.");',p+': log')
+              s=replace_one(s,'getView().showCode(error.getMessage(), "");','getView().showCode("Sign-in failed. Please try again.", "");',p+': UI')
+              put(p,s,'Generic sign-in error; no arbitrary exception text in UI/log')
+          # 4. Stop loading QR image over the network in the sign-in screen.
+          # Keep manual code/URL and existing external browser action; other QR features unchanged.
+          p=unique('SignInFragment.java')
+          s=read(p)
+          s=sub_one(s,r'(?s)Glide\.with\(getContext\(\)\)\s*\.load\(Utils\.toQrCodeLink\(mFullSignInUrl\)\).*?\.into\(getGuidanceStylist\(\)\.getIconView\(\)\);',
+                    'getGuidanceStylist().getIconView().setImageDrawable(null);',p+': QR')
+          s=replace_one(s,'ContextCompat.getDrawable(getContext(), R.drawable.activate_account_qrcode)','null',p+': default icon')
+          s=sub_one(s,r'(?s)    private final RequestListener<Drawable> mErrorListener = new RequestListener<Drawable>\(\) \{.*?\n    \};\s*(?=\})','',p+': QR listener')
+          for name in ('android.graphics.drawable.Drawable','com.bumptech.glide.Glide','com.bumptech.glide.load.DataSource','com.bumptech.glide.load.engine.GlideException','com.bumptech.glide.request.RequestListener','com.bumptech.glide.request.target.Target','com.liskovsoft.sharedutils.mylogger.Log','com.liskovsoft.smartyoutubetv2.tv.util.ViewUtil'):
+              s=replace_one(s,'import '+name+';\n','',p+': import')
+          # Do not permit an empty URL to launch an external browser after an error.
+          s=replace_one(s,'if (mFullSignInUrl != null) {','if (!TextUtils.isEmpty(mFullSignInUrl)) {',p+': empty URL')
+          assert 'Glide.' not in s and 'toQrCodeLink(' not in s and 'getTitleView().setText(userCode)' in s
+          put(p,s,'Manual activation preserved; dynamic sign-in QR request and QR error listener removed')
+          # 5. Immediately clear shared header cache on invalidation, not only at next refresh.
+          # Synchronize existing service methods; no claim about already-issued/in-flight requests.
+          for basename in ('YouTubeSignInService.java','OAuth2AccountManagerBase.java'):
+              p=unique(basename);s=read(p)
+              s=replace_one(s,'public void invalidateCache() {\n        mCachedAuthorizationHeader = null;',
+                            'public synchronized void invalidateCache() {\n        mCachedAuthorizationHeader = null;\n        RetrofitOkHttpHelper.getAuthHeaders().clear();',p)
+              if basename=='OAuth2AccountManagerBase.java':
+                  s=replace_one(s,'protected void updateAuthHeadersIfNeeded()','protected synchronized void updateAuthHeadersIfNeeded()',p)
+                  s=replace_one(s,'public void setAuthorizationHeader(String authorizationHeader)','public synchronized void setAuthorizationHeader(String authorizationHeader)',p)
+                  s=replace_one(s,'RetrofitOkHttpHelper.getAuthHeaders().clear();\n    }','RetrofitOkHttpHelper.getAuthHeaders().clear();\n        mCacheUpdateTime = 0;\n    }',p)
+              put(p,s,'Immediate shared header invalidation; synchronize local service update/invalidation')
+          # Harden shared mutable map against concurrent iteration; use one snapshot per request.
+          p=unique('RetrofitOkHttpHelper.kt')
+          s=read(p)
+          s=replace_one(s,'val authHeaders = mutableMapOf<String, String>()','val authHeaders: MutableMap<String, String> = java.util.concurrent.ConcurrentHashMap()',p)
+          s=replace_one(s,'if (authHeaders.isEmpty() || doSkipAuth) {','val requestAuthHeaders = HashMap(authHeaders)\n                if (requestAuthHeaders.isEmpty() || doSkipAuth) {',p)
+          s=replace_one(s,'applyHeaders(authHeaders, headers, requestBuilder)','applyHeaders(requestAuthHeaders, headers, requestBuilder)',p)
+          put(p,s,'Concurrent map and per-request copy; atomic account isolation remains follow-up')
+          # Record only origin and scope classes, not URLs, keys, queries or token values.
+          def literal_from(name,var):
+              s=read(unique(name))
+              m=re.search(r'\b'+var+r'\s*=\s*("(?:\\.|[^"\\])*")\s*;',s)
+              assert m,'Missing literal: '+var
+              try:return json.loads(m[1])
+              except Exception:return None
+          def safe_origin(s):
+              if not s:return 'unparsed'
+              try:
+                  u=urllib.parse.urlsplit(s)
+                  if u.scheme not in ('https','http') or not u.hostname or not re.fullmatch(r'[A-Za-z0-9.-]+',u.hostname):return 'non-HTTP or unparsed'
+                  return u.scheme+'://'+u.hostname
+              except ValueError:return 'unparsed'
+          qr_origin=safe_origin(literal_from('Utils.java','QR_CODE_URL_TEMPLATE'))
+          scopes=[]
+          for name,var in [('auth/V1/AuthApiHelper.java','APP_SCOPE'),('auth/V2/AuthApiHelper.java','APP_SCOPE'),('OAuth2ApiHelper.java','DRIVE_SCOPE')]:
+              value=literal_from(name,var)
+              known={'youtube','youtube.readonly','youtube.force-ssl','youtubepartner','drive','drive.file','drive.appdata','drive.readonly','userinfo.email','userinfo.profile','openid','email','profile'}
+              parts=value.split() if value else []
+              types=[]
+              for part in parts:
+                  label=part.removeprefix('https://www.googleapis.com/auth/')
+                  types.append(label if label in known else 'unclassified')
+              scopes.append(name+' '+var+': '+(', '.join(types) if types else 'unclassified'))
+          # Only after all anchors verified, write deterministic patch files.
+          for p,(data,description) in changes.items():
+              Path(p).write_bytes(data)
+          with (out/'PATCHED-SOURCE.tsv').open('w',encoding='utf-8',newline='') as f:
+              writer=csv.writer(f,delimiter='\t',lineterminator='\n')
+              writer.writerow(['path','before_sha256','after_sha256','change'])
+              for p,(data,desc) in sorted(changes.items()):writer.writerow([p,files[p],sha(data),desc])
+          # Compile exact newly added helper as an isolated Java class with fake Retrofit
+          # interfaces. This is not Android, real Retrofit, or a full application build.
+          from textwrap import dedent
+          actual=read(unique('RetrofitHelper.java'))
+          start=actual.index('    public static <T> T getForAuthentication(')
+          end=actual.index('    public static <T> Headers getHeaders(',start)
+          extracted=actual[start:end]
+          assert extracted==method
+          harness='''import java.io.*;
+          import java.net.*;
+          public class AuthProbe {
+              interface Call<T> { Response<T> execute() throws IOException; }
+              static class ResponseBody {
+                  boolean closed;
+                  public void close() { closed = true; }
+              }
+              static class Response<T> {
+                  final int code;
+                  final T value;
+                  final ResponseBody error = new ResponseBody();
+                  Response(int c,T v){code=c;value=v;}
+                  boolean isSuccessful(){return code>=200&&code<300;}
+                  T body(){return value;}
+                  ResponseBody errorBody(){return error;}
+                  int code(){return code;}
+              }
+          ''' + extracted + '''
+              static void check(boolean ok){if(!ok)throw new AssertionError();}
+              static void fails(Call<String> c, boolean strict, String expected) {
+                  try { getForAuthentication(c,strict); throw new AssertionError(); }
+                  catch(IllegalStateException e) {
+                      check(expected.equals(e.getMessage()));
+                      check(e.getCause()==null);
+                  }
+              }
+              public static void main(String[] args) {
+                  check("synthetic-success".equals(getForAuthentication(()->new Response<>(200,"synthetic-success"),true)));
+                  for(int code:new int[]{400,401,403,428}) {
+                      Response<String> r=new Response<>(code,"synthetic-secret");
+                      fails(()->r,true,"Authentication request rejected (HTTP "+code+").");
+                      check(r.error.closed);
+                  }
+                  Response<String> r=new Response<>(400,null);
+                  check(getForAuthentication(()->r,false)==null && r.error.closed);
+                  check(getForAuthentication(()->{throw new ConnectException("synthetic-secret");},true)==null);
+                  fails(()->{throw new IOException("synthetic-secret");},true,"Authentication request failed.");
+                  fails(()->{throw new IllegalArgumentException("synthetic-secret");},true,"Authentication request failed.");
+                  System.out.println("PASS: isolated exact-method authentication error tests.");
+              }
+          }
+          '''
+          with tempfile.TemporaryDirectory() as tmp:
+              f=Path(tmp)/'AuthProbe.java';f.write_text(harness)
+              subprocess.run(['java',str(f)],check=True)
+          # Test the two exact extracted invalidation methods with fake shared header map.
+          for name in ('YouTubeSignInService.java','OAuth2AccountManagerBase.java'):
+              content=read(unique(name))
+              m=re.search(r'public synchronized void invalidateCache\(\) \{\n[^}]+\}',content)
+              assert m
+              src='''import java.util.*;
+          public class HeaderProbe {
+              static class RetrofitOkHttpHelper {
+                  static Map<String,String> headers=new HashMap<>();
+                  static Map<String,String> getAuthHeaders(){return headers;}
+              }
+              String mCachedAuthorizationHeader="synthetic-token";
+              long mCacheUpdateTime=1234;
+          ''' + m[0] + '''
+              public static void main(String[] args) {
+                  HeaderProbe p=new HeaderProbe();
+                  RetrofitOkHttpHelper.headers.put("Authorization","synthetic-token");
+                  RetrofitOkHttpHelper.headers.put("test-page","synthetic-page");
+                  p.invalidateCache();
+                  if(p.mCachedAuthorizationHeader!=null || p.mCacheUpdateTime!=0 || !RetrofitOkHttpHelper.headers.isEmpty())throw new AssertionError();
+              }
+          }
+          '''
+              with tempfile.TemporaryDirectory() as tmp:
+                  f=Path(tmp)/'HeaderProbe.java';f.write_text(src)
+                  subprocess.run(['java',str(f)],check=True)
+          report=[
+              'SMARTTUBE AEGIS ROUND 29 TARGETED AUTHENTICATION HARDENING',
+              'PASS: exact 116 Round 28 source evidence hashes verified.',
+              f'PASS: {len(changes)} files patched using verified preimages and exact anchors.',
+              'PASS: isolated exact-method authentication failure tests; synthetic values only.',
+              'PASS: isolated exact-method cache invalidation tests for both account services.',
+              'PASS: dynamic QR image request removed from sign-in screen; manual code/URL retained.',
+              'Original sign-in QR image URL origin only: '+qr_origin,
+              'Scope literal classification (names only, not actual consent or grants):',*scopes,
+              '',
+              'Source-only experiment: no APK built, signed, distributed, installed, or authenticated.',
+              'Tests use extracted methods and fake interfaces, not real Retrofit, Android or concurrent requests.',
+              'Generic sign-in failure text and removal of dynamic sign-in QR image are intentional UX changes.',
+              'Remaining: complete logout/revocation and persistence clearing, multi-account scope isolation, in-flight requests, actual token expiration and polling, bridge/origin review, hostname/redirect tests, release build and TV verification.',
+              'Do not sign in on existing RC2 based on these tests.',
+              'END ROUND 29 REPORT'
+          ]
+          (out/'RESULT.txt').write_text('\n'.join(report)+'\n',encoding='utf-8')
+          print('\n'.join(report))
+          PY
+          cat round29-review/RESULT.txt >> "$GITHUB_STEP_SUMMARY"
+        id: authpatch
+      - name: Require exact uploaded Round 29 patched-source hashes
+        id: authhashes
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' 97d69e4baf7a5892a05ead595cc519779a1f1451628bca3e49cf1c0a21a5a1d2 round29-review/PATCHED-SOURCE.tsv | sha256sum -c -
+          printf '%s  %s\n' 629fa21fd13d9c91ad597392a390a6789de8e8136739c4dd2b0def474c29f543 round29-review/RESULT.txt | sha256sum -c -
+          cp round29-review/PATCHED-SOURCE.tsv review/AUTH-PATCHED-SOURCE.tsv
+          cp round29-review/RESULT.txt review/AUTH-ROUND29.txt
+          printf '%s\n' 'PASS: exact Round 29 authentication report and 10 patched-source hash rows reproduced.' > review/AUTH-HASH-CHECK.txt
+          cat review/AUTH-HASH-CHECK.txt
+      - name: Prepare pinned replay scripts
+        id: prepare
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, re, subprocess
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])/'round24-scripts'; root.mkdir()
+          def load(path,expected):
+              blocks={}
+              for b in re.split(r'(?m)^      - name: ',Path(path).read_text())[1:]:
+                  name,_,rest=b.partition('\n')
+                  m=re.search(r'(?m)^        run: \|\n((?:^          .*\n|^\n)*)',rest)
+                  if m: blocks[name]='\n'.join(x[10:] if x.startswith('          ') else x for x in m[1].splitlines()).rstrip()+'\n'
+              out={}
+              for key,(name,digest) in expected.items():
+                  s=blocks[name]; assert hashlib.sha256(s.encode()).hexdigest()==digest, name
+                  out[key]=s
+              return out
+          assert subprocess.check_output(['git','-C','../auditbaseline','rev-parse','HEAD'],text=True).strip()=='10ee87c76e5188780f0ccf9911e45b114a1586b3'
+          scripts=load('../baseline/.github/workflows/automated-hardening-round21.yml',{'resolve': ('Resolve exact runtime versions', '8381e603158eba59a4b77644c14e7b3e63fa541ca43631e34b34a9a2e09271b8'), 'versions': ('Verify candidate versions', '16e7c18f51a03dc1c67398a42c0cc9dda7c4183a4bd1527c463c7b483d20402e'), 'compile': ('Build unsigned APK', '5f856df88c7b30dd4023daed514121f691acba79322527f7ac9b6e1844f065b1'), 'inspect': ('Inspect APKs', 'cf3adbab396d7f937209fc49b6fb2fa1c3115237bb2b13a13a5e60a534ff9d81'), 'audit': ('Automated security audit', '79c7f6859fa0ad2d63f8c1989687079cc83273a913025806750960e484c93942'), 'policy': ('Enforce selected manifest and filename policy', 'bd223c92a0d38af9754f328875f33d3a6ee7e44c1dc465626cbb6aa5ebddc8ce'), 'permissionreview': ('Inventory requested permissions and selected permission callers', '47f8720c0f33db0512abbade3f4875eb9a7426e56cd2fe8105a542bdf547eb82'), 'osv': ('Query known runtime advisories', '846f0a16629e8b6b4ff77f79e6c6c58d5d2d0d0945958d68ef2c597b5d1ced6b'), 'artifacts': ('Inventory resolved artifact files (offline)', 'b22c61fb93063628f931e027374f12f5a1a322d2983e898d3f356fa054a562a8'), 'enginecheck': ('Verify upgraded native engine artifacts and ABI coverage', 'bb1e0e674c677983ee677624203fa5966f410dbab9ee85b7189b2a1273dc0892'), 'deep': ('Deep source and native inspection', 'c67b60d0475b38963ae3dbe6eaa46619eaa4bf07703430f71c6ec1c2e848d325'), 'nativechain': ('Trace native build transformations', '9860dd535e90c697ebe76a5778216664913295dc1f1d0204a77c0ccf4b7740ad'), 'smoke': ('Local JVM HTTP compatibility smoke test', '840891eaca79fada6c89812a69a2abfc4b3536eee8fca09f6a17d31c8a23efe3'), 'dnssmoke': ('Probe HTTPS DNS with resolved JVM jars', '543eb9c0637aab5561fc16cc5028d2eec98a267bec0d5012209da23af18c6efa'), 'androidsmoke': ('Android emulator startup, credential and app integration tests', 'ae5499bd5137e1f8de47da341c8700d3761cef201b2591004f19d3c33cb7304b')})
+          scripts.update(load('../auditbaseline/.github/workflows/automated-hardening-round23.yml',{'sourcecheck': ('Inspect security-sensitive source and isolate build cache', 'b4f3556bf36c1f8cdbdfad61fa0e40b3a885e0d4129bf71df337e632f129b8c6'), 'buildinventory': ('Inventory settings project and Kotlin build classpaths', '2a99b49319ebb45657b809aca83cedad3c5245ab6be4e591e622370e73ed274b'), 'buildosv': ('Check build dependency advisories', '980f1c494a9322664ddeccfa5a971e672a6355c1b85b931ec2bb091e0c7389ba'), 'origins': ('Compare fresh canonical repository artifacts', '691794e62fac7cc32e40ba3e3c8613ddb62bb692d972559783c97054e7d876aa')}))
+          for k in ('resolve','compile','artifacts'):
+              assert scripts[k].count('./gradlew')==1
+              scripts[k]=scripts[k].replace('./gradlew','"$RUNNER_TEMP/round24-gradle.sh"')
+          old='"$RUNNER_TEMP/round23-toolchain/gradle-7.5/bin/gradle"'
+          assert scripts['buildinventory'].count(old)==1
+          scripts['buildinventory']=scripts['buildinventory'].replace(old,'"$RUNNER_TEMP/round24-gradle.sh"')
+          old="'"+'$'+'{{ steps.audit.outputs.policy_ok }}'+"'"
+          assert scripts['policy'].count(old)==1
+          scripts['policy']=scripts['policy'].replace(old,'"$AUDIT_POLICY_OK"')
+          s=scripts['androidsmoke']; old='-memory 2048 > "$t/emulator.log"'; assert s.count(old)==1
+          s=s.replace(old,'-memory 2048 -tcpdump "$t/network.pcap" > "$t/emulator.log"')
+          old='> "$t/emulator.log" 2>&1 &\n'; assert s.count(old)==1
+          s=s.replace(old,old+'emu_pid=$!\n'); s+='\n# Observe connected signed-out startup only. No real credentials or playback.\nnet="$PWD/review/NETWORK-OBSERVATION.txt"\nprintf \'%s\\n\' \'30-second connected startup; whole emulator traffic, not app-specific attribution or malware verdict.\' > "$net"\na shell svc wifi enable\na shell svc data enable\nsleep 10\nstart=$(date +%s)\na shell am start -W -n "$component" | tee "$t/connected-launch.txt"\ngrep -q \'Status: ok\' "$t/connected-launch.txt"\nsleep 30\na shell pidof "$pkg" | grep -Eq \'[0-9]\'\na shell am force-stop "$pkg"\nend=$(date +%s)\na emu kill >/dev/null 2>&1 || true\nfor i in $(seq 1 20); do if ! kill -0 "$emu_pid" 2>/dev/null; then break; fi; sleep 1; done\nif command -v tcpdump >/dev/null && test -s "$t/network.pcap"; then\n  tcpdump -nn -tt -r "$t/network.pcap" \'ip or ip6\' > "$t/packets.txt" 2> "$t/tcpdump.log"\n  python3 - "$start" "$end" "$t/packets.txt" "$net" <<\'NETPY\'\nimport sys,re,collections\nstart,end=map(float,sys.argv[1:3]); counts=collections.Counter(); dns=set(); n=0\nfor line in open(sys.argv[3],errors=\'replace\'):\n    m=re.match(r\'(\\d+(?:\\.\\d+)?) IP6? (\\S+) > (\\S+):\',line)\n    if not m or not start<=float(m[1])<=end: continue\n    n+=1; counts[(m[2],m[3])]+=1\n    q=re.search(r\'\\b(?:A|AAAA|HTTPS|SVCB|PTR|TXT|SRV)\\? ([A-Za-z0-9_.-]+)\',line)\n    if q: dns.add(q[1].lower().rstrip(\'.\'))\nwith open(sys.argv[4],\'a\') as f:\n    f.write(f\'Observed IP packets: {n}\\nDNS question names: {len(dns)}\\n\'+\'\\n\'.join(sorted(dns))+\'\\n\')\n    f.write(\'Top socket pairs (whole emulator):\\n\')\n    for (src,dst),count in counts.most_common(30): f.write(f\'{count} {src} > {dst}\\n\')\n    f.write(\'Encrypted DNS/TLS contents not inspected; OS background traffic included. Zero packets does not establish no network access.\\n\')\nNETPY\nelse\n  echo \'INCOMPLETE: tcpdump decoder or capture unavailable\' >> "$net"\nfi\ncat "$net"\n'
+          scripts['androidsmoke']=s
+          for key,s in scripts.items():
+              assert ('$'+'{{') not in s,key
+              (root/(key+'.sh')).write_text(s)
+              subprocess.run(['bash','-n',str(root/(key+'.sh'))],check=True)
+          Path('review/ROUND24-SCRIPTS.txt').write_text(f'PASS: {len(scripts)} pinned scripts checked; Gradle invocation, policy output wiring and connected observation adapted.\n')
+          PY
+          cat > "$RUNNER_TEMP/round24-gradle.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec "$RUNNER_TEMP/round23-toolchain/gradle-7.5/bin/gradle" --no-build-cache --no-configuration-cache -Dkotlin.caching.enabled=false --dependency-verification strict "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/round24-gradle.sh"
+          printf '%s\n' "$CANDIDATE" > review/candidate.txt
+          test ! -e gradle/verification-metadata.xml
+      - name: Retrieve exact baseline evidence
+        id: evidence
+        run: |
+          mkdir -p "$RUNNER_TEMP/round24-evidence/21" "$RUNNER_TEMP/round24-evidence/23"
+          for round in 21 23; do
+            if [ "$round" = 21 ]; then commit=d8fd644fc7940784e68819bcc2edf6a2cfd755e3; artifact=Round21-Review-v044-http412; else commit=10ee87c76e5188780f0ccf9911e45b114a1586b3; artifact=Round23-Security-Review; fi
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "automated-hardening-round$round.yml" --commit "$commit" --status success --limit 20 --json databaseId,headSha,conclusion --jq ".[] | select(.headSha == \"$commit\" and .conclusion == \"success\") | .databaseId" | head -n 1)
+            test -n "$run"
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir "$RUNNER_TEMP/round24-evidence/$round"
+            grep -Fxq "$commit" "$RUNNER_TEMP/round24-evidence/$round/workflow-commit.txt"
+            grep -Fxq 2cd908706992e3c276a46578c06e7eeeacfaa47a "$RUNNER_TEMP/round24-evidence/$round/source-commit.txt"
+            grep -Fxq "END ROUND $round REPORT" "$RUNNER_TEMP/round24-evidence/$round/RESULT.txt"
+            echo "Round $round run $run verified" >> review/BASELINES.txt
+          done
+          grep -Fxq 'STRICTCHECK: success' "$RUNNER_TEMP/round24-evidence/23/RESULT.txt"
+          grep -Fxq 'ANDROIDSMOKE: success' "$RUNNER_TEMP/round24-evidence/21/RESULT.txt"
+          test -s "$RUNNER_TEMP/round24-evidence/23/BUILD-HASHES.txt"
+          test -s "$RUNNER_TEMP/round24-evidence/21/ARTIFACT-HASHES.txt"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Apply audited build overrides
+        id: sourcecheck
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/sourcecheck.sh"
+          python3 - <<'TIMESTAMP_PY'
+          from pathlib import Path
+          import hashlib
+          p=Path('smarttubetv/build.gradle')
+          old='buildConfigField "long", "TIMESTAMP", System.currentTimeMillis() + "L"'
+          # Use the first observed build timestamp of the pinned diagnostic candidate.
+          # Keep this value fixed for this candidate; revise deliberately for a future release.
+          new='buildConfigField "long", "TIMESTAMP", "1797593138751L"'
+          original=p.read_bytes(); before=original.decode('utf-8')
+          assert before.count(old)==1 and new not in before, 'Unexpected TIMESTAMP declaration'
+          after=before.replace(old,new,1).encode('utf-8')
+          p.write_bytes(after)
+          assert p.read_bytes()==after and old.encode() not in after
+          report='\n'.join(['PASS: fixed candidate TIMESTAMP = 1797593138751L', 'File: '+str(p), 'Original SHA256: '+hashlib.sha256(original).hexdigest(), 'Patched SHA256: '+hashlib.sha256(after).hexdigest(), 'Only the build timestamp expression was replaced. Future releases must choose their own fixed timestamp.'])+'\n'
+          Path('review/TIMESTAMP-FIX.txt').write_text(report)
+          print(report)
+          TIMESTAMP_PY
+      - name: Apply approved Aegis launcher branding
+        id: branding
+        run: |
+          python3 - <<'BRANDPY'
+          from pathlib import Path
+          import base64, hashlib, re, subprocess, xml.etree.ElementTree as ET
+          A='{http://schemas.android.com/apk/res/android}'
+          T='{http://schemas.android.com/tools}'
+          base=Path('smarttubetv/src'); main=base/'main/AndroidManifest.xml'
+          assert main.is_file(), 'Main manifest missing'
+          res=base/'main/res'
+          assert res.is_dir()
+          assets = {'aegis_launcher_icon.png': ('9ea24601523a71a8524056382dd65156af2e30aa001b66cb9c34f6144493ba28', (
+              'iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAIAAADdvvtQAAAroklEQVR42u19d5gV9bn/+y0zp21hd2ELRSmCSLNiwJJmokhikqux'
+              'xNwk9ybqjTfml+jzRPNcryGJ9141JqgoGkVMMCKINUWxoYIKUqQJWJHO9rP1lJn5lt8f78yc2QJBWPac1fk8j7g75+w5Uz7ft3/f'
+              'FyBEiBAhQoQIESJEiBAhQoQIESJEiBAhQoQIESJEiBAhQoQIESJEiBAhQoQIESJEiBAhQoQIESJEiBAhQoQIESJEiBAhQoQIESJE'
+              'iBAhQoQIESJEiBAhQoQIESJEiBAhQoQIESJEiBAhQoQIESJEiBAhBgDIZ+6CCfmkL2mtez8OAAd4KSTQgKRFt3+11vizDqDPbx+h'
+              'NPiNQdrhr/pTTTIycLmCwOeklDrEP2eMGYZhcE4ZpZQxRjnnhmEYBqeUAhANoJXSGjSKGKW1VkJKx7Yt27ZtR0khhDz0b+xGrJBA'
+              'eWAMAn9VSvV8HpTS4pKSwYMrhgweUlZWVjG4YnDF4LJBZcUlxUXFxYl4vKS0pKioOBaLxWOxaDQSMSOMc8YYpZRSyjjnjFFGCSGg'
+              'ARmJX+R/l1JKCKGUUAqkFEIqIYVwRDab6ejoaG1taUm2tra3NieTyeZkS3OyubmpoaFx7769yeZmpT61BOKFeVqUUl/ASCmDjClK'
+              'xIYMqaqsqho2bOjoUWNGjRl17DEjhw0bWjF48OCKilgsdhhfpzVoBQCaECD0gIvKcZxkMtnammxtbW1ubm5taW1ta21ra2tqakom'
+              'W9raWtPpVDabzaQz6XSms7MzlU6lUqlPMXsKSwIRQhhjANCFMQSqKqtGjhw5duzYSZMmTZw4Ydzx46urqkpKSg70OcqFJqSLVeS9'
+              'Sjy7RBOi8Uu7mc+O4zQ2Ne7fu3/Pnt0ffvTR9u3b99fu37dvX0sy2dba1t7RIaX8pJf2adVipBB4QylF3vgHjz3mmFNOPfWss8+a'
+              'etrUcePGVVVV9fSMkCbBTziA+nMvE1WSUkAJZbzLhTc0NOzYseOdLVvef//99997b9fO3bW1+9pbWi0pepWO+HUaNPFuYFfz2XXR'
+              'XJ6GRvRR1VM+b8rKyqZPn/bFL31x+rQzJk2aNGjQoCBdhBBaa1+1BWVGwDxyHxYh+MwI8owQYIwHpUxtXf22bdve2bJ5y+bN27Zt'
+              '27ljR319o9KqJ1F8O93nQU/fqufJEEIJOVTq+A5jt0/u9ueFSUSSL+qgSACAkpKSL33pS9/85je/8pWvjBgxwn8PKrIgV4I/4APF'
+              'A56v7gZltEYtphkl3MhJpo8//nj9+g2rV69ev37du1u31dbXdzklQihjB/L5SQA64KPrQ/bF+sSToF7IwLfxP3MEopQSAlIqAJg4'
+              'aeJ3L//upZdeOnr0aHxVCKGUpoxQQv0QTvAOdguxdGOP1gpAc57zDOrr69esWfPa8tdWvrnynXe2pFKdQX/efxj4gT0ECfHpdLC4'
+              'AGcRM5JIxBOJWDQaNc2oYZimaRiGaZoR0zSjsWgiHo9Go9zgjDHOOCFaKiWEFELYfnjAdmzbtmwrk8mk0+l0Om1ls5lMOpXOZDIZ'
+              '3ZslTgB80qv+onLeCIQLCBXW2Wed/Z/X/OSb3/gGOk3+YgrGeIJECdrCgSdK0EyWUiqlKeWMud+1devW5cuXL126dO26tfV19d2U'
+              'Zrco3wE+PAfT4GYkGovFSkpKy8vLK8orysvLi4qLS0pKSkpKioqLS0tKS0pLihJFsVg0EolwbpimEYlEDYNTyk3TiEQipsG5wTnn'
+              'jDFCCWggB779tmPbti0cx7Lszs7Opuamtra2zvbOxubGvXv27tq1673339u9e3fXS2OEQP+LpX4iEGMMqTNlyom/+tVNF110EYoN'
+              'x3E4Z65NGqBLTwIFBJJ7DCOIviCRUm7YsOG55557/vml69dvsCwraMoE72yQlL3QxTQSiaKSktKysvKqysrqoUMryssTRcWxWDyR'
+              'iEciUcM0TdPg3DANg+PZM8YYZYwzRhljjDHOucENxilH2hiGG3RilFFGKUpYQinBB48nyTkP6sqD3E+lZGNT0/bt29euXbti+fKV'
+              'q1bW1bpk4pz72r8fyET6QWdxzm3bLi0tnTVr1o9//ONYLObZtt2Nm+Cj9Y8EEgV4REmlCICvqjZs3Pj0008vXfrchvUbfJMcIwI9'
+              'V2TP2xqLxopLisvLy6ura6qra8oGlcUTRZFozDRNw+ScGUgStIspZZyziGlGIhHDNBCcc0op5wbnPn+YYXCDcyQV5wzf40W/KSZA'
+              'kECUEsbw84kvVrslYQKWn8arCzqedXX1K1Ysf3TRoueXLrUsC++MEGLASyC8XY7jfPUrX71rzl0nnHAC+lP+9fdUUt08kaB+kVJL'
+              'qSilnBMAqG+o/8ff//7II4++8cbr/s1inOuuEeReqUMJKS8vHzps2LChw8vKy03TZNwwDcMNSVNXy1BKuWFEImbEjEQiJuecMsYZ'
+              'NyNmLBqNRWNmxDRMgzPOUW9xwzC4aZrRSCQSjZqGwQ2UPpwzpt3c2QGFS093zzfOcsq36zNTSgEQzl3lvWXLljvuuHPBgj9LKX2p'
+              'P1AJRAgBAlrpG2+88be//S2lFKkT1ErdzOGeegqXo9ZaCsU4w1u/cuXKhQsXPvnUk74RgB976IYkJTQWj5mGqTUIKYRwpFIu4ylj'
+              'lALxku3o/gQeIT5OV5K4YAZnhmFyZE80lojHo7GYaZqmYUSi0VgslognorFoIhEvKioqKS4pKi6KJxLxWDxRVFScSCSKEtFo1DQj'
+              '0WiE+abcAUiGYrWnV+EHqJavWH79L36xZs1aSonWR9f/J31Il56hEUrpQ/Pnf/8HP/Cv8CDhjaAQ0hpQdxGilVJ4T9Pp9F//9td5'
+              'D8x77bVX8Y8OpKcGCighjBumacSi0aJ4Ip5IJIqLioqKSktLK6uqKioGl5eVVVSUDx5SOXhwRXlZeXlFeXl5GaM5hmFa17cj0frh'
+              'nFuWNWvWrNtuuw2fQr58tMOJVRBKGGW4TBc+slBrbdu27yr7yfNe4b2qpdSOoyzLwSOtra2oAYNJj4ObmYe2eki3JUQOC7Q3sBw4'
+              'gnUFhikP/WwjkUh1Tc3JJ5982WWX3XrrrS+++GJtba1/Sx3HkR5s20YmPfbY4uLiIgjYiwW/pCg1DMOMmIwxZI9lWXhV3bjiH/Rk'
+              'cheOOY5Q0qXO7NmzR40alXOpDirhB14qoAcTg7zzLfRe/7ZicMWMGTPuv//+puZmvG9IHSmlEMKyLK31ihXLywaVYtXKkS+5/rgd'
+              'pmkCwO9+d7sve3y69ERXSmkhtRBSCKm1trLW3Llzx4wZ41s5B7qPnxEgxxhjWL4UvBsjRoy49dZb2tvbfQ7hLbVtW2v90ksvRaMR'
+              'bhgDgEBolMyc+TUUqkGp0k3wBBWXUlpKJYSysgLf/OSTT5104kl+YOMzTp2DUAplFf56/PHHv/D8834BjK/atNb33jvXfzqFuzhQ'
+              '95eVl2/f/rFSCu27g9o6ud+EkPjDtm3bvv3tiwLZhpA6h2o54IP4v/+7BTnkr1iUQxdccEGQQ/80Vpm3a5g7d67W2rJErxZPrzTC'
+              'VWJZ9i233FJcXAyBkokQh756MaoJAD//+c9R9gghpJSoCnbu3DlkSKUf7y7ERYCZCtu2hBBSql59roDx42oulLcbN26YNm1aUA+G'
+              '+KQ2OP6KDtfNN/9P0DXDJfr73/8evblCXJx4TgsWPKy1tjw38gCuu5RSCaEtS+Dx2XfMLi4qAgDTNEPB0yeGEaV0+Wsr/DoqvO9N'
+              'zU3VNdWFpbzwdNHzGjduXCqVyimsrg5XNz7ZtqO1rqur/drXvhYKnqPhykz73OfswEpGIXTVVVcW3K2mlEYiEQC4+eabg5Q/iN+O'
+              '71m9evXYsWPRzxoAHuYAET8YScInsmjRYnwinimtXnzpRSDQTevl/6QBIBaNvffue0EfsjfTRwohcCk8/Je/xONxADAGSpB04BCI'
+              'Uoo6YerU020LQ4tCCqGUSqfT4084AQC6RZLyZr4BAKZmzph+hpRSCBk0n7sZQEIIlD2/+c1vgpZTP4h0TCZ8dgwsTEJTSt9a9ZbW'
+              '2raFFK4/f+VVV6Ep3Seyhx4JdbzAKAeAL59zDqUUa1V7LaXw33/NT6+ZNWsWJrePapLPF9Qo+YQQSimk0aEUbQ1oaA2MUqXUihWv'
+              '4wF/C/bUU08Fd9dIH4Af1sl1+XYsSTn77LPwqeHrftUpAKE0V29w5RVXPjj/QcMwhXCOegqdACVUSjlz5sypU6e2t7c/88wzO3bs'
+              'QJk0cHP4h/qYAABg3dvrAIAxrIajAHDChAkA4Nh2sAw8b7cCz6C6prq+vgGrdnrazUK4wZ6r/uMqAIhFo5TSflj7aA3MmzfP16TN'
+              'zc3/8z83V1VVflr9vqBMRbqcdNJJuFaV0kpJrfXOnTsxWtutAj0/Z4nP4Nxzz+1pPqMjL4SybaG1vvo//7M/Iz14Yhd/+xL0YBF4'
+              'ert27/7Zz36GJry/HfZTaVADQFlZ2d49e7TWjqPQPM1ms+PHj+83A/SfWdCMAcC1117nO/BdbWc3WnjDL2+AfqxK8YsCHpz3oJQS'
+              'S0rQirctC89t8+bNl3/3crwKwzD6pMCooNiDFUjc4Bs2bNBa27b0VcH06dP76nEcJge7FR2PGzcOAKT092e5x6UUpskemDfvtltv'
+              '45wLKfo58MCNnOeFRhg3DGTS5MmTFz6ycMWKFTNnzsSQ/6csAae1ZoxJIVtbWwCAEoXFngCQSMT76kEc0f3y3ZkTxh+PrqNSoJRL'
+              'Lykl53zVqlU/+38/5VjgrfvJXvPro73OGN19LtyhppQ666yznn322SVLlkyaPAmPuKJogLtpbpmeUlrrttYOvAdag5IKAIqKi9H7'
+              'OfJrPNIFp6QqLS09duTIbjpVSk0pq6+v/973vmdZNun3lY00pa6d2F1w+gkjtPMvvvji1W+tueeee8aPH49C3uR8oLfU0ForrQGg'
+              'vaPNE8AEu2ahEd2rUdvvBNKqsnJIZWUlAFAKlLpyCE2gH/z7v23fvt0wjH7YX9K7KRDQX/5OhuD+VPzZcZxYNPaTn/xk3bp1s2f/'
+              'oWZoje04fjE/FEK8/wiQSWe8O4CBFUjEExDYaHYk6+QwCRQMxA0qHRSPx5XSeJ+xb4JhsNl3zH5h6fO4qzB/QRfdjQHdIh/4L+dc'
+              'g5JSJhKJa6+9bt3addded208HpNSUkr8rUgDFKl0CgCkVFq7T8E0jT6LlRyJnY86a8iQStRZSrmdMThn295999ezfk29vW35sieC'
+              'ke7gXs9g+zp/BxISRQgxdOjQ2X+YvWbN2ssvv1wpPXDta7w03OWttcZcNgBQyvJMoGA7ixHHjMBDaLQqBUqpn//8Z6lUilHqL/QC'
+              'bW/To7MCGkZCiIkTJy5cuHDp0qVnnHkGRrYGaDZNOMJ/av56zr8E8j2dIRWDAYBQjX1bOKcLFix46cWXcJd/fq0HLKnueQ7dKhmC'
+              'm4j9iggsHJgxY8Ybr7+xaPGiU045xc+mDRSTCBetIxwIdLHpW0eYHvn5DSovAzf9qzknyWRy1qxZmCgtgHyTPtBp98qqoKr1N/YD'
+              'wGWXXrZq1aq777576NChQohuXYgKXIVJIf0FrwqKQIiysjI8W6UUpfSee+7Zs2cPZivzvwTVJ7tf3foGYTwXDSPDMK655pq317/9'
+              'ixt+EYvHhRADJQ3iSyCltO7rlrFHRiACflDBcRSltL6+7t65czEWVwiBOH3gdXlwGgW0G4AGQiju06uuqv7drb97a9VbF198CZoU'
+              'hbzjEReOH1PFBKW/rgpAhSkNAJiVxJt+z9y59Q0N2FikYA3nQ5D8gP1BtHIbPSAVKaW2bWcymcmTJy9Z8tgLL7zwhS9+AePXnBfi'
+              'vk88IVRhXkGx1OA24S8UFYblt5EIr62rvf+P92NcTmuNe5Tyvgg/0Xv9XB5SJ/gPLl+tgVKWTmfSqfS55567bNkrixYvnjx5MpZM'
+              'FJpGQ6JIpTQa0UoppaXQjiMKQwK5USkTV+fCRxY2Njai0TB16tThw4dBoC1h3vlzcHHoShqshXMp47JHKeSPcqUS9lajtLMzZWWt'
+              'yy699I03V95yyy1lZWXoJBecYaQxtqJxS4NU0nHsQpFAhBAzYgJAJpNZsGABalwzEvn2ty/BorHCEey9nokOtAVDvvibZpVbhOXW'
+              'pWhNAm2EtVaaEKqUbmvroIT+8pe/fPPNN//9hz9E9Y2lFAWixDCHKpXERgRSKtsuAALh0+BYLAmwYsWKLVu24O07feq00WPGtbd3'
+              'Qt67P/0z9hJNPBIp3+JxGaN017B1lyY0SmuplFaaABFCNDY2H3PMyAfnz39t+YqZM2fiTpoCqDHSAKC0ElIpiSV+yrKttra2vnLm'
+              '6ZGsaK219AzlRx9diIcZ4+d/7evSzQQXiB3Zm+RRoJRPki66K0inXP8QlP7KH+SjAE0jrZTWjPNsNtvclDzttKlPP/O3x5YsmTx5'
+              'stcvLM/2NfWaCSL7M5lMfX19ARAIAACUlNwwUp2dL774IoqfM6ZPP+mkE7VShsHyrsKCrey72paeysLQmucxKuVRBJmhcgaQ34rG'
+              'VQRCuTv8fS+NUEpoe3t7S0vrt7514SuvvnbrrbdVVlaifZ0XV98NuFPiBREVIZDNZttaWwvCBsLzS8Tjr61YXldXzxhjlJw/c6Zh'
+              'mLFolBVArLYbdTzR4jZGQxGvtMLWMkoqbHfv6i/XAALPls4Fc13bWimppO+laTfOSwiBpsYmx5HX/PRnLy177UdXXMk5D7Y17mdI'
+              'gV3xpWMLpSCZTDYnk9BHGW56mKTGxqXYiY2xZ//xLADYtj18+IjJU05UUhimKYWC/I8I6dJy2nvSntrKGcg6ZzoD5Cxo9x9w3Xi/'
+              'I5/LMfc3z7vxRJRUAEQK2dDQUFFRcdvv/vDc0hc+97lp2P6y/2kkpLRt4QjhOA4hdM/efU1NTX1lnn5iAvmRfrx5UdNsaGx8a+VK'
+              'fPX0z00vG1ROKTO4AeSQwr5H24H1grA61y3NU15egYz2LWbliSOltMzpLun/X6IZ5Dlo3mvS13RSKYGaDTRjzM5azU1NkyefuODh'
+              'R4477jisDOm3e+KWZVLqm3NAyEcffogqtdc5JP2qwpRSzDC2bdv2wYcf4YlMmz6dMxaJmJGIwRnNO4GUu1M2JzJAB/mkAtzRsmvz'
+              'K/Ao4okiHfTz/bic0kgsKYXMtSXxpBWhhHOWTDaXDio7b8b5eRnDi2UFQkhHCKXU5k0boMc4gMM+pSM1UwzD2Lp1K9a8VQ6pnDz5'
+              'RE3c2DQjOXb3vyLzB2igBPI2JGg/NKJ9vws8QeT+4LY5x/Fh7vRd77nnfDYAhQM7UBdAt8k+GDICVHOUUtB6cEVFXlaUlNJ2hBCC'
+              'UJpKdWx5ZzO4E836QIUdKYEoZRs2bcKfTz311OHDh3d2tkfMiFSK9NZWPC+xfK2V1rTrQuu2gy0YUfSK0b2W+QqdNuhSQex9lPeX'
+              'gRiSTxLUiY5wCBDKyJtvvpkXAiF9hZTxSGTnzo+3f/hhHxbpHj6B8Aw6Ozs2bdjAKJVKTZs2PR6P2lbWNE2ppPJSwXnhkFf0g5Pt'
+              'tGsGAM7xdgd6Kw0BuxoC+QwkTUBCuX/oCyJQHjkDZMwJKQDtVUTpoqJirfTvb//9smUv98/8ip7iWCopHMcw+Jo1qztSqUgkgp06'
+              '8kkgcLPTlhAO4xykmDBpEuZQOecgoXCmFWPywSeIVrlhHC57lD8p3tVX3WQNyhJf7vhzg7w2En4nCZeBaBUliooMw1i18s3Zf7h9'
+              '5co3g/M9+0eJ+xP1bNtxhEynMy++8Dz6y/mXQLnhoJQ5tl0ztOa4MWOU0oZpYsOXgohDU9KFN74LqXTXLJgfiXbJ5SqsAHt0UEoF'
+              'mpB0JRCA1lIKIxItHTRow8YNd991x9LnngWvH0gelBcAp0wpaRrGtm1b3163DgDKy8tbWlqVkvkkkH/70SE8dsQx1TU1VtbCkRD+'
+              'OOP8bs8j3rxmIv1BUtBlrELO1PEsGdVN9AQi1a6KUxhU9HP93phmgmnU8oqKffv3/+62Wx5e8KdsNuv3KMqXHlegHMcxI+bLL7/k'
+              'OE7EjHz5y+c89dRT+YxEB0cz4cIaceyxRfEEY8RwZzsWUK8C5eVGpVJSBvqfu9FCnXPdPaGCOkhIiWVAubih9oOFbm4S34JNmUtK'
+              'S4WSf7zvvgtmnvfA/fc5joPFLfmq7kUCZbNZJdW+ffuWPvsPQsiY48acceYZUoo+eUD8MKjTMyoNAFWV1YZhUkJx9KP2tnXmd9YQ'
+              'igitMHOqoatho7r6VL4j78d4ckXVQMA3nbuEJHHCEhQXF2dt67HHFj/wx3s/+OB9AIhEIpiTz3smRyltGMbfnnm6rq4WAL75zW9V'
+              'VFSAN4f0CPUDPzxS9zwycuSx3KDeUCMupQheRr60GCVUaZBKASEqUGCvDwqV+w+C/pVnI7vqGYvt4/EEZWzZspfnzp2zaeMGz9zR'
+              'uJ0vj2LYt9qi0ei+ffueeupxQkgikbj0O995ZdnL0H3CX57iQODVbA8dOpRRYhjuUEgpmVfLnc96IEKIUqCkIoS49rHrZXUJ/Ljq'
+              'TCrPNFZdA4du9Dmgv0EKaUYiJSUlGzduunvOnS+/9IJvtAalTp5TgS6BYgsW/CmZTALAv373uyNHjs6ks9BHuz15nwhJ8ErrmTu/'
+              'mBJaEAaQ9DKcVFE3f6q8Bo4BDik/yZ6LB/qOekDZuZ+gTNMsr6jYtWvnrf9332OLF2ct11IuqMGAhBClNAFYvfatd7duoZSWlpb+'
+              '6MqrmpuasAr5yMXPkbrxfqcLpVQ0EvEWpysZC2FLRqD+wo0p99BWbmhRuQViAbddd90nBlpKCYQUF5e2trU+/PBd8+c90NzcRCnh'
+              'nGN3toJij6eh2Ntr16AlevXV11QMrmxv70AZGRwG3d8E6mZKE0Ji8RjKcIJT0aGAoJQGIoPmj/KT8YHoMSYskDJeMhR3haEihuLi'
+              'Ytu2n3j8sfvvv2/njo/BG9KOO7gLikDBcc+RSNSysiefdNIPf/Sj2tq60tJSy3aga+eJw7ZW+WGfn99dBm8fYxwAcCI6jkcvEDfe'
+              '30cRNJ+DdWFBpaVzUsitWpRCSiUSiSLG+Ruvr7h37px169b5gcH+mc1+hDRSSiZi0TvvmqMAAJRvG8GBByD3hwQKcihXWUKJ2/WO'
+              'UYPnf1sCVuIpraimfjFGIGPqihgVDDZ7F6O1Fo4wTDNuJjZseHv+gw+g84Llhfn1zw/9GVFKHcf51a9+ffwJE3fs2MGZAQCU9Vl9'
+              '7eFLoG6E9aqPff5QlEl5kUP+l7qDgpRWxN8eqJRSSBoS8Of94b94SEhpGEb54IodH29/8IH7n3zyccdx8NIKXOoEnxHnTAhx4YUX'
+              'XnHVf+zcsZMxLhzhl6P0SYiOH/FZuuE6zHsz5hbc5XdjfJDZSiupJOa2crswggmNrol3IQQhrKSktLk5+fDDf/7zQ/OTyWbso3Dk'
+              'Ybf+BGNMCDlp4qTf/2F2fV0dFnUoLaVUWcvKswTqEex1Sx4IcSex+z/k945TSpTSQkjNvKAy+PtLu7AJCEF+FBWXpNPpR/6y4E8P'
+              'Pbh37x4A4NzAksMBwRuvvxG3bWvEiBEP/enPmYyVzVrudAcFSrsEyn85R1DXojD0+1oQQvpQ0R5+HEgpzH0BEAioXT/77hrTUiqt'
+              '4/EE42zF8lfumTNn8zubApay0ydB235cNsxx7JqamqeefmbwkKqG+gbOOc5AlkoqpW3LLhQJhM0DsXWX7xlSSnHfRn6jIADgOAIL'
+              'lAkhkAvvdGlYLYQwTdM0oxs2vP3Q/AeWvfxST0t5QPDGb/boOHZpSemiRYuHDRuxd+++iGk6UgDxKueUTqdT0DWVcdhhiL5odk8p'
+              'AFiWDV2GiFHTMPNqQgIAeJl0r85QKz8SjQ35GOflgwd/9OFH8x/841NPPI67JrAwA/Jdi3JYVjMXQlRUVCxevGTMceP27NlrmqZU'
+              'ClcMAYIhsFQqdRCrsf8IFCxcz2QykCuhV5zzktKSfHlhfrEOZRQI5AbBeLERISWltLhkUFtbyx/vvWf+vAdaWpLgJah7BksHiNXM'
+              'hRCVQ4YsefzJsceP379vf8Q0/fnZbs0lIYSAbReMEY1t7QCgvaMdvO75UipKWUVZeR4fAyEUQDLKtLulHV1FQCFUXFySyWYXPfqX'
+              'P82ft2vXTgDAbuhBtzbYp6zwlRc3uGM7EydOmv/Qn2pqhu7ft98wDSUVXrNbz+1VqafT6b5SzfyIF7pLkfqG+m6vDh06zLdD85Fl'
+              '1ACwdeuWiy6+1LFtzg0M9iSKigzOX399xd1z7tq0cb1/hhjm6SvB3q8mMyGMc8d2vj7z/D/Omy+lbmpqNk3TDYDhXjhcPKABiBCi'
+              'taWlz769r2y3uv11vuWBR0aOGpnHFYkJlsefWLL+7fVV1UNjsVhJaWlFRcW2rVt+es3VV/zwB5s2rseYlR/dGXA9+QghhsE1gOM4'
+              '11133SOLltiWaG1tjURM0BrtY3QdpFJCSux1l0qlGxsbIJfPyIcEClrvuNbr9td6QQiiNQGA0aPH+JKg/61RPLfWlpYrfvT9q3/y'
+              '0/Hjx3e0t7/6yrKnn37CsuwCrL44jEfAGHMcUVxcfNecOZdeevmuXbuEkIxxpRQQbxMl0sjbu0YIaWpqqquvB4B8FtX7yosQQikD'
+              'kNt3fKQ1MEYlBl0AJpwwPh6PZ7PZ/tcFvkShlDY2Nvz21zcF7nsetWofRnoopnJPPfXUOXfPnThx0s4dOwhllFElvbZ8yh0+QTxd'
+              'I7U2IpG6+rpUZ2dfLekj7ZHohxD37N6dTCYppd5eUDVq9OjRo0fn9zmhUY+jIbxpGDCwMhK92Muc4ySh//qvG59b+uKxx47au3cf'
+              'xY56mgBAoJ+RDPyksc3+ju0fQt/Nu6RHvtaxl9v+/XUffviBp8WokNI0zbPOPgvyO5vTLefAHfJqoKQjDqgvuDsOZtKkScuWvfKb'
+              '396cSqVSnZ2maeCYG5cxbnsjrZSWUgkpBW4yUdJxnHc2b4K+G39zRNN6/KwF51wq+cYbb0DXOXgXXXgh9Fa4FOIwdBamI6LR6I03'
+              '/veyZa9MmXLS9u0fS6Uoo4EKFJ1rrOam+5S/rdIwjMbGhq1bNuOSzk+DqW5BtmAs8a9//SuGhaSSqKS/8IUvnjb1tODkthCHZyyj'
+              'xXP+jBmvv/7Gr2b92rZlS0uLaRhuhYq/Lx83H2GbI+nLI7esLBqNbly/rqmpmXGOI8Dz0GAqaP34tir6zG+9tXrdurdx/wOyyjCM'
+              'm/77JnCL7dmAnkKaH3OHMby9Y8eOfXjBw8/87W9jxx6/d89eKSVhzOtcDV36F+Xqcl1pJIUUQiipHCFfful5z0jqm5hFnwkGxpiU'
+              'gnF2wde/LqXyB/2NHz/+3W3bNr/zjhvaGsij//pf6iitq6qqbrrpprlz7z35lFMbGxqz2SxlTGFbK8jtcUQLz99iG6je1Wj/GGb0'
+              '3Xe3PvTgPA2g+86o6DPzFg2dJx5/vK62DhWWHyu6c85dx40ZY1nWp2mo9lGjDsXd0FLK8vLy66+/ftWq1ddffwMAaWxspJQRSlH5'
+              'gAa/QEUqr/GeDnYkdrs+4nsYZ0seW+Q4DgFSWOOefKXGGW9ubr7zrjspJX5dh1Kqprrmiaeeqqyqwt4DIUsOYiZrrYQQgysqbvjl'
+              'DWvXrrv11tsGlZXX1tYJKTkz/A1K7hQhDX5JE3gzGdydDsprvKe1ECJRVLTh7bWvL3+VUton8cMc4/vws3DwUSQSefONN6ecOAVL'
+              'I3AxGYaxadOmSy655IMPPkA/vwBm0RWKtsK75G/w/fd/+7cfXXHFqFGj0ulsR0cnJSTX0tzftq+w64OUrrkspFsv5vpeUkkppJAS'
+              'O9tpLX/6k6u3f/ghoX0cfyd9voZs254yecqrr75aVl4mhGSM+gZ1U1PTjTf+1/z5D/ljtgb0VKgj5A2G8f0mAidOmfK9H3z/O5dd'
+              'PnRojWU7qVTaC2IpLV2XCekjpfIaeUopVe4ffyCGp8Icx5FKxePxW/73Ny++8DxWC/XxhfThHfHlkBDivPNm/P3vf+OMC4n1Hlgk'
+              'RAFg5cqVt99++3PPPms7jv8nwbG3n25KoYGMQ7EAIGKa582Y8f3v/2Dm+TNi8bhl2dmsRQgBAgobDcsAL7RWUkqlg/1gsWjOa14j'
+              'lXB7xDqOI6VKFBXPvfuOJY8tMjh3jsJ+EtInd6RbTSSWZV140UWPLlwYiURsW3DOiRtk1yiT1q5d+9iSx5YuXfr+e+/hGL2egh2Z'
+              'F2x/qnvbETdQ6k27tV447rgx/3Lhhf/63X+dMmUKAFiWbVs2pRQ3YUu3bZF2pYlEZ0p5HfKVFB6BAgMYMOUupBSOwxgzzOh9c+cs'
+              'evQvR6/JzlEhEACgtDz3vPMWL1pUVlaGe2Vwx0+ubhogk8lse3fbpo2bNm7a+O7Wrbt2795fW5dOpT4pJw48YZPkZobpfzKp75N+'
+              '6T99v1+kHORNUVHRl7/85e985zvnn39+aWkpUsfbOwtaKym1crud55qXe+pJKyW10hIlkdcCy9VaUkkpHMdxHBlPJFKdHXfMvv35'
+              'pc8d1RZNpG8XWfCeohyaPHnyvffdd9aZZwKAEAKlt9bYN0MbBgs+9I6Ojvr6hra21obGhuam5s6O9mRLa31DfTKZbG9rz2QyqXQq'
+              'nUm3tbalOjot25ZSKK2EI2zbyYtQORCHUHyiMYtH4vH46aef/o1vXHDB1y84buxY5J9lWUj+XAN9L/HpTUr05ihItx2+lFJpwE5r'
+              'bg816ebfbccRQkQiUcbY6tUr59w5+6OPPsIGukfxJhzVW4xyyDD4j6+++obrbxg2bJi7FjUBQvAR+K1PvV2tB1ruoLSWQmStbCqd'
+              'zqYzqVTasi0hpW1lOzs629raOzs7s9ls1rbS6VSqM5VKp7KZrOPYjuM4tpW1LCtr27ZtWZZl247jaKWIBq21UFJK7CcmvcmEbhcG'
+              'v3cCM7jJDdw/aVlWa2uLbdtBDvm9SoLx0oqKijPPPHPGjBnnfOWccWPH4UH/M8FtE+vvyAdvbgJW/7td+LrYy26pRo5A3pYYEolE'
+              'NMC2bVsWL/zL0uee1QCUMXWU88fkaC9QjEcrpSorK6+99rorr7wC+6tpCUIKykjXdovBdssKk8nK6yPvvg0AxxK4PeeAYEMojBdg'
+              'Cb2bCAqMH3CEY9m2cITjOLZjO7YjHMezTaUQwrYd27atrGXblu04bj2oQlopJaVlW5l0qqW1Ze+evTt3bm9sbBRCIGPQDw86OGNG'
+              'jz7nK+d89avnTps2bfjw4b7K8zPNuS55umufK++SVWDOlHstgVEMyHchJQAYhsm5kUp1bNy4/onHH3/1lZf9Xdj9kMYm/SPq0WMH'
+              'gGOOGXHJpZde+C8XnX766Syw8xCXkdbgCyHtBVW9vdzu3mTl+xk6qPullLmtc/56dYQrWISU0hHClflCCCGEI7xX/cfj6wR8aplM'
+              'uq21dd++vXv27Kmr3Z9MJq1MWmrtd0UKqrCamurJkydPP+OMs886e+rUqSUlJf6lYWkbBui7tMfXvXRJ8y1l7TlWrmkshFSKAFDK'
+              'GOeccylVc3PTBx+8/9Zbq1a89so7mzdrT4H2WwUE6U+LAT18/PXkU06Zcd55X/j8FyZMnFBdXWP01lpaSoXP16OOdBuj5gYvaXza'
+              'QkrhCN8r8QegCI8gQnihNm8hCylwq4tUUgjpOE42m011djY2NtTV1u7fv6+xsb41mWxva0tl0gcavzh4yJCJEyZMnz7985///Gmn'
+              'nTZkyBD/JceRuL+ym6WPaR+/Z14wkyW7jXtxe/xQxtyWOUKodCbd3t5WV1u3ZeuWdWvXrFmz+uPtHwUKRKm3AwM+bQRyrUtCKaNS'
+              'Cv8aBw0aNGzYsHHHHz9m9KhRo8dUVVYNGTK4uLg4FovH4vFYLBYxTdOMUMZwOoi/ttBiQMljOw7yQ7hjBJFSDpoICCml49jZrNXZ'
+              '2dHZ2ZlOpTs62tra25KNzXX1dY1Njc1Nje3tbanOzkw2e6DzHzRo0KjRoyZOmHDaaaedfPIpx48fX1VZGfTLvGZTlBDA1F8wskUI'
+              'BA0dcLuaILEIIZRQwiijDLSGbMZu7+hobW1pbGysrd2/e9eu9997970PPtjx8ccNDQ3Bycu+nZAHTyKPcVjKmD5AlSBlzDSMaDSa'
+              'SBSVlBQnYnEzYhqGSRkzTCMSicZiMcMwsZYKu2eSQCm0VBLNHSml4zjCsYWQUoislUmn021t7Z2pTjR3DuYBEFJSVlY5pHLkyGMn'
+              'nHDChEmTx447btSoUdVV1YZh+G+zLAuroLA7GwGkAjn0xLFSur2zI9nckkwmG5saGxsa6+tq9+zdu3vXzt2799TV1TU3N/Wcs4xq'
+              'NI9NqPNJoF5DOLmmPkrq/pqzEY1GSwcVlxQVl5QOKi8fXF1dNXLksSOPHTly5MiRo0ZWVdck4vHD+2QsAbNtO51Od3R0pjo705lU'
+              'Jp1paWtrampqampKNjU3JZNNTc3NjU2NjfXNLcmO9o5ge+SeBgAEOrvrgh5qXACs6vZDL799sqAf+BHFSCRSXVU1fMTwmpqhZWXl'
+              '1TXV1dXVZYMGFRUVRyImdjdCBiulbNv1/N0SPqWFEJZtpVLpVCplWVnHcWzbyWYzqc5UqrOzvbMja1mObVlZK5PNpNOZVCqVzVqO'
+              'Y0sh9CFcuD/SUOteQvAF96TgMwmDG4wzcNt39FPHMUIp6dreP0iOAidKSKBDEHXYpQ970XeJELr9sgiACoQNe81p+GFlv5fVAErY'
+              'hQgRIkSIECFChAgRIkSIECFChAgRIkSIECFChAgRIkSIECFChAgRIkSIECFChAgRIkSIECFChAgRIkSIECFChAgRIkSIECFChAgR'
+              'IkSIECFChAgRIkSIECFChAgRIkSIECFChAgR4rOB/w8T4xEoWLEF8gAAAABJRU5ErkJggg=='
+            )), 'aegis_tv_banner.png': ('e77b607a6dc4761b91678c2332ea5c3d7af7089b1296632d879b3d9d31af7a41', (
+              'iVBORw0KGgoAAAANSUhEUgAAAUAAAAC0CAIAAABqhmJGAAA1T0lEQVR42u2dd5wURdrHn6runjwbZnfZXeIuSYJkxCMqQTGdZAXP'
+              'O+7MgJ6eenrK3XlymPU1gARFDGQRAyiCiWBCBCSzC8vmnGdmZ6anu6vq/aNmmmER5E4WFq6+ftTZmZ7pVL9+nnqq6nkABAKBQCAQ'
+              'CAQCgUAgEAgEAoFAIBAIBAKBQCAQCAQCgUAgEAgEAoFAIBAIBAKBQCAQCAQCgUAgEAgEAoFAIBAIBAKBQCAQCAQCgUAgEAgEAoFA'
+              'IBAIBAKBQCAQCAQCgUAgEAgEAoFAIBAIBAKBQCAQCAQCgUAgEAgEAoFAIBAIBAKBQCAQCM5TkLgE59PdQqjRf2Pf/0UYYye+PvGF'
+              'QAhY8GuFasKlxRijlIorIxACbqaKxRgjhLhQf9YYKopis9tcDqfD6bTZbE6X0+1yOxwOu91utVpkWZYVhb8ABoQQQikAIECMMcPQ'
+              'NU0jlBqGQQjRdT0UCvh9gUAwEAgEgsFQKBj0+/26rot7cX4hi0twbs0sxphSSiklhJgfeZI86enp6WnpGRkZ7du3b9u2batWrVJS'
+              'UhISElwul81ms1gsp+k2m9TW1lRVVVdXV9fU1NTU1JSWlVWUl9fW1dbW1FZXV1dWVgQaGsRNERZY8MtgjDHGhmHEKrZnz569evbq'
+              '3r17125dO3XslJKSgjE+RX/WMAillDGsyDKWjn1QXV1TXFKcn5d3NCfn6NGjh48cKS0traquavD7VTV8On3s0+xFC4SA/+eQJMn0'
+              'kK1W6yWX9L/ssssHDx7ct2/f1NTURhsTQhij3FRTyszOMMZYUY65TnV19VlZWXv37d23d8+B/QeO5OSUlZX9XIcZSZKEMEIA3Fc3'
+              'AYDT7GAjQAij2Cia+XWhbSHgC1y6ppM8YMCAyZMnX3311V26dDE3ML1o3hmONYmUMkKoLMumSa6urtmzZ/fWrV9v++H7gwcOFBeX'
+              'NDKkkiRxlRJK2cnFiSUkYQkhjDGWJMlisciyjDHGGDEASqhBDEM3CCGGYei6fgqd850yyggl4nYLAV9QfV2MMSEEITR+/Php06aN'
+              'HDnStLGU0kaKNc0jpYwxJsuS+emhQ4e+2rRp48YN23/YXlFREeuTS5LEA2CNNGa1KDa7w+F0eRITk5OS4uLj4+PjExITPYmepCSP'
+              'Oy7ObrPbHQ6H3W612txul91ht1oUWVEgap8JITywFg6H/Q3+UCgUaGiorKysra2tq6svKio6knMk92huVVXVzz6tBELAF4LhveKK'
+              'Kx577LHBgwdzY8t1G2tmGWNR9QIhBmNMURS+we7du9evX79u3bpdu3ZpmhbbkQaAWBtrsShxcfEeT5LH40n0JKW2SE1LT4+Pj7fb'
+              'nU6nw253OJ12m81utVhkRVFkRVZkWZYURbEoiqLIiqLIsixJWJIkCWOMsSTLkoS5WT7FaVZXV2dnZ2/avOmTTz7Z9v02fnin75kL'
+              'hICbr3oTEuKfeebZO+64g5tcOGEmBu89Rr1lCoAlCQFASUnJBx98sGLFim3btplKkCTpxD6ny+Vq1apVWlq6y+VOSEiMT0iw2+xY'
+              'khBCsizbrFbFokhYUiyK0+lwOpw8jm21Wq02m91mc7lcDofdZrVabTaLRZEkyaIoCJ+qbRBCuHGmlHLf2/xo27Ztc+bOXb5smTDF'
+              'QsDnvXq7d+++cuXKiy++2LS6sbEf02GmDIBRLk4A2Lr167feevOjjz6qra3l78iyzEX7s7Eii8VitVgpY4ZhEGIwAHwsnowwRtwe'
+              'cmeed48xxrIsK7JisVrsNrtiUWRZtlptdrvd4bC7XO64OLfL5XK53AkJCfHxcXFx8QkJ8QmJiYkJCU6ny+V2OR2O4yVNNS1ssVj4'
+              'WWzcuOHee+/Lzs4WGhacf8iyDAB9evepqKhgjGmaZs6mioW/qeuGrlP+6Zo1ay6//PLYpwDXW/M5NZvdnpyUlJmZ2bt376uuuuru'
+              'GTMWvb5ox44doZDKT0dV1XA4zBirqakZN26ceTUEgvPF9soIoW7dulaUR9TLXU0eZzZfU8oMgxqGwdv96tWrL730UrNXfOZ0i34J'
+              'bCIdh2wiSRKWpFN3gzt16vTggw/m5OQwxohBVDWi5z/8/vdCw4Lzp0+CEMbYarX+9NNPjDFd17lpPV66lFKqaTpv4ps3bzatLldR'
+              'Mz9BU/Smys1P49zuxx9/nPeQ+bCTbuiDBw8yw1oCwXngPM+ePZvb3sY+c9QO67rBGCsrLb399ttN6Z7XTZx3qvnra665pr6+njHG'
+              'femsrCy3232+n6DgwofHqLp06aKqqmEYvJdrqpdbYMMg3PAuX768ZcuWpsN8wXgfPCI9fPhwVVV1XecafvLJJwDAHBgTCJpj8+Um'
+              '6LXXXmeMhcPaCUGriNtcW1s7derUWIt9gcGF+thj/zId6aqqysTERDjtpcsCwbkxv23atPF6vWan14RSyvvDe/bsufjiiwGguYWX'
+              'z7g7HR8Xl19QYDrSN910E4holqCZ936n3TWNjwxFxo1YxHnmjfj9Dz6Ij4//9e2YT5SSfikyfA6dEYtFAYBHHnmEMRYMBCml7695'
+              'X3jRgubb9+NN88MPPoyNMEdHenXG2Pz58035/Sr7drzd/sV5jufQH+nbty8hhHf78/Pz3S6XmWZEIGheGkYIJSYmlpSWssiMKEII'
+              'MYyI5zxnzhzTcv7KHQHA1KlTN27cuHjx4t69e5kyblbC4AcTFxdXWlLKfRFN0zp37nxh9x0E5yvcqA4dOrRR2Dkc1hhj8+bNOyMa'
+              '43sZNWqUadvVsDpv3ryMjIzmJmPulQDA1i1boyE9Nnr06F/vgAiO83TEJThT5hcAunXtBgCEUP4OpdRiUVatWjV9+nS+ovBXrnrn'
+              'khg+fDhjLBQK6bpuUSzTpk3buXPn47MeT05O5vO6moNCGGO8n19aXgbRVRwpKSkgAtFCwM0NvhIQALp14wJmhIBhEFmW9+7de8ut'
+              't3Dh/fqcFfwXDN3gQ1ayLPMOtsfj+ec//rlr16677rpTURS+9vice6r8aOtr6/hfAOB0OmOfdwIh4OYCX+7HM2xgjBijCKG6urrJ'
+              'kycHA0Fujc+YwT++F81lbBhGmzZt5s9fsH379ptvvpkbPdOPPYcC9vl85jtxcXEQTQwk2owQcDNyobmLmJqWCgCShACYJOG777n7'
+              '0KFD3CSe0d0dU4i5PpFnyTN0o3fv3kuWLNm6deuoUaN4V/zcmuJAMAAAPKeXzWYTrUUIuDkKmJsXjycJAHSdyLL04YcfLl+2XJZl'
+              'XdfPrH4YZeZ+YxPTSZIkKzLPXzVkyJDPP//8vffe6969O+97n6v4Fk+FGUn3JcJXQsDNsw8MAAnx8YmJCVxI9fX19913HxcYnPFs'
+              'rCfoMLaGA+/98rlfEyZM2L59+9y5czMyMs9VfIsYhtnFYCLDjhBws7XATpfLZrNRSmUZv/DCCwUFBU2VjOL4x0Gjp4O53A8AdF13'
+              'OBwzZszYtWvnzJkz3XFuM7511i6ObujHBCy6vkLAzVbAbrebL+UvLSmZ9+qrPAlOkxh8YCfuvZGkuSmWZZkSqmlaYmLi7Nmzd+zY'
+              'cfPNN/NcVmdtcR/PX08INXvCAiHg5ojNZkMIEEIvvvRibV3diRlez6JPDwDRMkvAMJZ0TQ8GQ507dV6yZMmWLVuuuuqqsxbf4j6I'
+              'QQhjIkmlEHAzhs+FLi+vWLz4TQDIzMxMSvJAE8xbOLUfyhij0bTSPCM8pYQyhjEOBEINDYFhw4at//TT1e+917VbVx7fkpoyvsUo'
+              'IxTMWaWinQgBN1OsFgUA3l39bm1trSzL48dPlJtm5c3JtBadxdloGTKjlEuapyBFXq/f5/VPnDBh69ZvnnzqqdTUVNKU8S3KmGEQ'
+              'YhDdMEKh4C8+gARCwOcGSVYAYOWK5QCod+++3Xv08nl9Z8llNs3ucVOx+X8IIZTEpORCCBhjVVW1kiQ/8re/fff9tunTp1ssFt4x'
+              'bgpTzI9F08IVFZWmiy8QAm5mFthmO3o0Z+fOnRjDuHHjXS5XE9m0RhqLkW3E2BLKCKGEUhLVMCXHEgwYhFJKsYQJIeXlVR5P0osv'
+              'zfn8i69GX3V1U9QoQ4CIYVBKVTVcVVUp2okQcLMjMpHD5fr00w2apme0y+jfvz8wBk0cH2KUUcItLeOOs/kX/yT6Kqpn/inhNplS'
+              'ShHGoWCovKysW9fuS5Ysf/Otd9q0aXNmJ2DqhqGGNWKQ2rr6wqIiEINJZxSR3+TMeLAAoKrqls2bEUKXXDowKSklpKq4aQRsVvRE'
+              'gBgwxsw6ZEBZpL9LWWMoA4huSoEBBf5dSinCqKGhQTf0CRMmSZI09Q83n8HjZIwZho4wLsrPLy0pgZiqFELJQsDNiPKKiqKiIsbY'
+              '4MGDrTarw25X5CZxofnADCGUV8aJLWUYkS7PhmkKGxgwiK3MEhlhOjYLMxLgqqyo6Ny5s9VqUdXwmRKYbuihUBgQOnhgXzgclmWZ'
+              'jwwL9QoBNxf48GbO0aPlZWVJnqS+ffvJMnY6HU3URiOao4wiyvcQ6QPzHFxRE3yiEWaxCuYajv4AIURRLPEJCYvfeiOsHpPZmehf'
+              'YB4+2/7D9wghEAsJhYCboQuNECovK9M0rUfPni1btjR0XbFYDdJE8xYQABBGEUM06i5TBoxSQknE5katMbBIPvmIcAGixhpM/1aW'
+              'lfj4hKO5uf/4x8wVy5dCdHHVGQkNMMoIpWVlpVu2bGWMkTP0XBAIATdJKKtHzx7uuLgGv5+nZWwKMEYAQAklgBgAJZTGGFxqWtao'
+              'hiN/H3uPcStOCJEkyZPoqayunvvqnDffeN3n8535rimjVqv1u2+/LSsrzcjIKCoqEsUKz2RjEJfg1+uWN3reLjt16myzWmw2q9Vi'
+              'abLJxggACKWEEEM3jo3zUjPyTCkhhmHoum4YBld4pKSLYRjE0DRd13WnywUYLV26ZMxvr3n5xRd8Pp8kSWfc7Q/rWjAQWP3uSovF'
+              'cu2111JKRVFbYYGbo4x502/VqjXG2KIosiw10TgwX8xACGHRGDSNCUpFesKUkOgMLMbjzQwYY1zqDqeTMbZu3dqFC+bt27sHABRF'
+              '4Yk0z/jRupzub7/7Zs+e3aNHX9X94osZY7IkG0Q40kLAzaYDzF/wlXqtW7WUJWy1WmRZbiJfESFMKBCDgASxw0jRVJg0JiYdGQ6O'
+              'ypvaHU6rxfrD9m1zXnnp661bAABLmFHWFLOUeWwvGAouem0BAEybPqOoqDDqQAiEgJtVVwRjnvXC4bAjjBVFliTcRFFoQighjDKK'
+              'GI4RJ5hqZRHjC5RRYIxQauiGrCjuuIS83NyFC15d895qPnGS96Wb7tGGMf7qy8+rq6sHDxkycNDg/Qv3gZhIKQTcPLvBAGCz2axW'
+              'G0II4aZcMc8tK6EAhEUnYMUM7AJjjFDGqyESw5BkKSExsaK8fN68ucuWvO33+82sHU3tm2CMa2pqXC7no4/+w+8P6IbBDbCYxSEE'
+              '3Owcae4xyrIsYQwMJEluuplYPGgFgI5Z3Wi0mUaCzdQgBiXU4XT6/Q1vLn5j8RuvlZSUAACX7tkJBXOhPvK3R7t16+5v8EdsvshK'
+              'KQTcPLvBjLHIeh4Ekiw1USU+3TB4tSFKiUH43GfgsSzKeACaEEpdLhcAbNzw6bxX52RnZ3Hp8lj0WWpbsmwYxm9/e/3vfj+1uKQ0'
+              'ISEhomrRYoSAm62SEYoMHUkYN9GsIwRgEEPTdUmSjpUQJ5EItGEYVpvdLivbtn236PUF33y99exLFwAURdF1vUePHk89/WxNbS1C'
+              'iBCqqqpoJELAzVzD1PQem+DHI48JQzcM3YhOzYiEr3RdV2TFHR+fc+Twgnmvrl37IUSrsTTFOsFTtSpF1nW9S9cuS5etYAw0TeOR'
+              'NZ5iViAE3ExBMZMQm6IqAn8maJpuGIQxSgmQaAYOSZISEz1FxcUvv/ziu6tWBAINfHX+2Z/2JMuyoRsZGZnvvL3MbnfU13tlSdY1'
+              'lRISCDRAzNQX0WCEgJuXelVVDYfD3EhabVa7ww5NEHGVZYkv6mUYDMOgjLndcYFgcMmStxbOn1deXmb6zGc/iRzv93bu3HnZ8hXx'
+              '8Z76unqEMaGETz4xXWihXiHgZtf7BQDDMLw+H3/hsDuSPEn5efln0JfmewmpIYyxqoZlWXa53Qxg/fpPFsyfezg7i0vorAWZGz2/'
+              'MJYMwxg5YsTLc+YpsuLzeiVZNo7VZGS8zIpQ7xlEzIU+c5cSYwCoqqzifU6EUOvWrc9sZ5gve1r70UdZ2dmpaWnuuLgdO36847Y/'
+              '3X/f3Yezs3iOWF6B4SyfuyRJDBghxp133rl0+UqLxRoMBSVZpuasTkrDYb2ivEy0E2GBm6n/LEuSRmlxUaFpZDp37nxmS2ny50JR'
+              'UeFNUyYNG3Z5RXnZ119v5fMlILrQ/+yfuCRJhmE4nc6nnn7m9zf/oaSsnBi6JEmGQQD4yieKEGoI+AsLRUodIeBm60IjBACHsrLM'
+              'NjrgkkvMCR5ncEcY44ry8tXvrjSt37laoMd3bRjGZZdd9uRTz3Tu3KW4pJSXdjGIwRNxRTPIy9XVpdwCi/oMwoVujhgGAYBdO3cC'
+              'gNVqBYDBQ4bExcVxs3kGd8R/UJIiq53OiXp5ZRZCiMvlmjVr1vsffJSZ2b6qqlKWJcoYIYQSxiNtukE0XceSdOjgAZ5SR+TkEAJu'
+              'dv4zQgiAIYR27tqVlZWNMQ6Hw+np6RMmTGiKnOkxsynPgXTNEPfYsWO3bP3mgQceqqvz+nw+CUuRZAGMEUL4+kQWTS/w3Tdbjnkr'
+              'AiHgZuU/s+hgrKqqS5cuNd/8+99nxrndjDGMz/vSuKZ0CSH9+vZdterd5ctXtm3TtrS0DAAQxpRR02tmEEnno+u6JEl5ubk//LCN'
+              'x9hEgxECbqbw7u7bb7/d0BDgtQ7at+/w4osvEkIQgrNTDbCJ+rqmdLt06TJv/vwvv9r02+vHVFXXNDQ0YEli0XUUkewg0RIvjDFC'
+              'DKvN9v6a1YFA8Py9As331ohLcGZNsSRJXm+92+0aNmwYLx3Wr39/i9X6xRdf8AXD55EPaVYS5jMxL+7e/fFZs1586eWBAwf7fQ0N'
+              'DQ0IYwbA8wdE6z8YEStMKDFIOBy2O51Zhw6+8tILPN2taCRn+B6JS9AU0R2LxfLppxuGDRsaDoclSZJlec2aNY8++ujhw4dNmxbr'
+              'fjcrVfNJoLHu7rBhw2697bZxY8e53S6vt0FVVUDAnWWDEMMghmHo/H+RfwklRA2rGEvBYPD+++7OyTmCMRblRYWAm7vJ4sM8lNKU'
+              'lJQvvviiZ8+eqqpLElYUyd/Q8Nabb7711lu7du362W9jjMx5H5GcrMerOvbPUwj+v3sWnKjb5OTkMWPG/HHqHwcNHowxCgRCmqYB'
+              'QpRSwzB4jIoHqwzd0HkNQkqJYWi6rqphq80WaAg8+siDu3/ahSWJimSUQsDnkR2mlLZo0WLNmveGDBkKAOGwZrVaAIAS9tOeXT9u'
+              '/3H37t1Z2VlFhUVerzcUDOq6rp+LAM+JukUIDRo0aMqUKWPHjm3VqhUAqCFVNwgAkGi9w4huiUEJNegxARuGoYU1ypjd7sjNzZn1'
+              '+GMHD+wXtlcI+HzVsM1me+yxf/75z/c6HA4ACIXCsqwoyrFYTjAY9Pv9Pp+vwd9QWV3l8/qCoaDP76uprvHWe8OaGg6HvV6v3+tX'
+              'w6qqqsFQKBwOU2IQYmiarmncezUYAwSMRBf1x9REoliSFItFliRKWTis8sEnLtrYBQ82m61fv35XX3P1tddc27t3b/5mKBTilYwY'
+              'owahJJqqh8/fMKJK1jRN0zRCqKTIiqzU1tZ+vO7DNxa95vV6hXqFgM9vDQNAt27d/va3v02aNMlms/GPdF3nOXEkSZJlKeowH0sB'
+              'YBAwDJ0QSinRdD2shg3D4C/UsKqFNTUcDgaDqqqGQiE1FOJdUF3XVDWsqio35ozSUCjob2jw+331tbWFhYVFRQWqqsYqKikpaciQ'
+              'wddcc+2wYcO6dOliOuG6rpu1l3iyS4PwXB+8Wreua7puED49G2MMCGuaVlxc9PnnG9e8925Bfn7sFRAIAZ+vvWI+YwkAOl900dgx'
+              'Y6677re9evWMi4trtCWhzNANLg+uVbOir67H9DgJ043IPzrP6k6pHtnCMHQjrIUb/A1VVVXVVZU11ZUlJcUFBQUVFeWxA7Dx8fE9'
+              'e/a87LLLhgwZ0qdP3xYtUiLHQAgv1wAA5FiS+GOlhvmMUT5ZEgAMQlVV9ft8uXl523/Y9u233+za+aPX64Vomk4xZ0MI+AIxxbFr'
+              '69u0bt2+Y8euXbp07NgxPT09ITHR6XC6XC6n02W1WhCWeCQMY4lSquuGxvVpGIQQXdPD4XBYC2thTdPCDYFAbW2t11vvra+vrqos'
+              'LikpLyurrCyvq6uLPQCHw96mTdtu3bv17dO3X//+3bt1a9u2rfmpqhoYM0nCOJLR6+cCYwC6TsJhtba2rqysvKSkpLio6Mjh7INZ'
+              'h/LycosKC82zkySJ5/kR910I+EKTMbfGP2uXEEJOu12xKAhLWJJsVpuiKBCpwxBRlVmdO7JGjxiargUCQe6mYgCL1eJ0uVq0aNGu'
+              'XbsO7dtndujQsUPHzp07Z2Zk2uy2XzxCQzdUVQ1r4UAgUFdXX1dXV1NbW1FeUVRcVFpaWl1VVVlZUVZWVl1dEw43zm4VO2Is7rUQ'
+              '8IXvV5sDRbF1P/8LnA5H23Zt09JapqWntW7VKiU5JS4+zuFwOp0Om9VGKAmFQsFgMBwOqyG1IRAIBoOGYRiGHgwE/X5/IBjQtHAo'
+              'GPQ3BHx+vxoKmpv94imYHWaenEvcWSHg/3Vhn+LPqFrguNoGDACBJEmMATnTBYcQQhgjM89mowLD4n4JAQuaQP8IEKDTeRaYsox9'
+              'cZpzRQQCgUAgEAgEAsEF1ptA/xuJP9AFd9siFcV+ZWj3HPdjT4PTPzX+m3yhxdm8IOa5nOW7YCYJE/PAzhvMBFEnvt+cF5E3taEw'
+              'F/SanGKqxjl5DDXR9WzRokXLli3/F1q+fGGolz9x01JTO3Xu5PEk6ZpWXFJy+PBhXgrgHOZtPE0ralZvsFgsVquF59/hx8zbJALE'
+              'GCOUmssVVTUUqYx0ShVZFMuidxalt0xnlM6fP/+999Y06dUwrT1CYLc7EEYYoWAgSM+KQ8QT3N544+Q5c1+xWq0PP/zwgvkLeLEI'
+              'YeSaqQWzWCwA0Ldv3+XLl1dVVZqes6Zp2dnZL738Ep+g3wx7RJIkKRaLxWrBEgYAnqzj5ZdfLi4uzsvLKywsLCgoKCoqKi4uLikp'
+              'Li4qKigoyMvLO3r0aHFx8erVqwF+IUdPtOa4vby8nF+TmTNnmjtq0vMCgAf/+vCRI7k7d/6Um5v/53v+bL7f1B4HxvjgwYP8fAsK'
+              'C3h6UCQSYTZPeAuefOPksKqyk+Dz+W6//XaekO0/8vdO567/pz4w35gfyTPPPJOTk5Obmzt79r8hmol2xYqV7DT4+uuvAQCfPNml'
+              'OVPKZrNlZ2XzqdQPP/wQAPAZmqd55P/dCSYmJuw/kFXvDZSUVtbVN/ywfafD6fjFnzr9fZ1sM0mSEEZffPklv0rbt2+XZblRr+EC'
+              'i2+dx0nGeJq1rl26vvX2W4rFousGABQWFn799dc7duzw+XwAoGma2+2ePPlG7qPy7Da8BAlCSJZl/j7vK/L7ijGOfZ+/PvHBoShK'
+              '7IIb82djt+E9cy4k8zfNXWRmZnbo0CEzM7NN6zayLCuKws8o1rWOLp0/Vi2FRoswyXyXJ2hYisLPUVEUi8XC3yEGQQhJkmwGtHj7'
+              'Plnn2TxBfh1OJ5rAj2fEyCtatWpdXV1tGEZdbW3XLl2vuurqk6XXbXRIsffixMvOfyH21vDt+cVgjDHK7rrrrrffeWflylW33HKr'
+              'YRhmmhTzFph/iiR75xJuSZ599lnGWCgU1jT9gQce5GXpAaBtmzZ//etfw+FwaWlpamoqnLzYJ3fCY006x2azmX+a7alRWIinv2rU'
+              'fE9hIux2m+nBLn5jMdfnq6/ONTfIyMjo179/3759+/Xr16dPn7179vIGt2nTpv79+w8cOKhv3779+vdr06bNid3On92jy+XKzy/g'
+              'P/LQQw9FvwInHrZpmmIvAkbIovzMCZ7aNq5ctaaisjY3r+hITl5+fnF1df2y5Stjf9k82th9ORwOnvbgxI8AIDYvL7/1p2WgYlye'
+              'SNRHkU92x0UQ66zCIzEXXdSFMWazWbKzs1944XkEYLcoBmWFRUXPPffcd999C4AqKip4wfi77767f//+siyvWrXqq6++evSRR64c'
+              'PdrpdNXX133wwQdz5sxRVTUtNe3ee+8dOWpkYmKiz+f77LPPXnjhherqah464inLu3XvNmXylIEDB6alpcmy7PP5duzYsfjNxTt+'
+              '3MF9V0rpn/70x9GjrwLGtmzdOn/+/IceemjSDZMsimXIkMFjxoy98sorBw0ahDFiDEaOHLlw4UKbzVZdXfXQXx/Kz883z7Gmtoa/'
+              'KC0t3bFjh/l+//79H3/8X4piqays/PvMmaFw2NTA008/7fF4AMEbixZt2rQZYko3BAOBuLi4f/z975cPH+52u/1+/7fffrtgwYKs'
+              'rKxGQy+Kotw0ZfL4CRMzMzMlSar31m/ZvOX1Ra/n5eadIgbGP+rf/5KhQ4cGg8FgKPjEv2c9Pmu21+v7zW8GdenaNevQIYwlXgOd'
+              'm1Bd19PT0ybdMOU3vxmUkpIiSbiiovyzzz5btXJ5MBg8/qhI584XTf3TLX379LXZrF6v75tvvp736itDh112w41TQsHQwYMH5r06'
+              'BwDGj59w9dVXY0n5/rtv3lj0Og9itWzV8tZbbh1w6W8SEz0AUFlR+f2271etWl5YUChGm87Rs0eWAeC999bwJe9+v/+qq66K3YD3'
+              'KmPN5rq167gtWrZs6dYtWxp1LN99993+/frl5+c3ej87Ozszox1fDOhyuZ5++ulQKHRiv5QQMvPRmeZ+Fy58jb//3nvvLVy4kL9W'
+              'VdVut5t/NsLv98XHx3P/nNv/LVu2Rg94mSRJiqJYrVaM8QP3P8Dfr6iosNtspiVJTklWo+GA+++/DwA8Ho9pgZctXbpn9+4TYwQT'
+              'J02C6GpHAOjYocP3339/4uF5vfV33HnHKewwN4xzX51XVl5TWFS2+M13AGDV6g8KCsvKK2pmz34SAGRZiTV9V1119f4DWSWlVfkF'
+              'ZcUllSWllUXF5WXl1V9t2tq1aze+L36jp0y5Ka+gtKKyLi+/pLCovLyi1t+grvt4/aJFbzUEdX9DeO269dysv/TynOhFW8Hv/8CB'
+              'A7Oyj/r8IZ8vpKokpBqBoOb1hYpLy6dNm3biYJuwwGcpBA0A27f/MGHCeE1TXS7XunUfb9y4YdPmTT98v+2n3bsDgQDXOaWUL8T1'
+              '+/08nDNx4iSLxUIIDQYDbreby2/SpElXXHFlQkI8AHi93vj4eABQVbVz586zn3jid7+7GSHkdDpvv/12nhnH7/fn5xcgBF0uukhW'
+              'FACY/cTs7T9u//zzzwHA5/PyJfijRo6MT0gwnymyLPl9fl4HnEvdMAxVVRVFKS+v0HXdtPOUUnPhEZawafcopcFQkA+N1NXVsZir'
+              'QQmtqalp0aIFAPj9AQAghPeagVJ60+9+FzHsNTUul8tqtYZV1e12r1i+vKS46Pvvt0mS5PF4Pv10Q8dOHQ2DyLK0e/fu2trabt26'
+              'paWlud1xCxcsLC8tW7tu3YljMxhjXdfT0tKHDh1eV1/ndrk//GANAKz/eN2QwUPq6uqGjxgVH/+Mz+czs5Rc0n/AK3MWGIbu8/n8'
+              'fl/WoYMIoS5dujmdzoyM9vPmvzZx/JjaulrG2IgRI198eW6Dv6GurtblcpeXl+u6lpaWNmjQ0Nq6uoL8/Lg4t9/v45eirq6uqroe'
+              'AIKhIAA4nY5nn/u/5OTkmpqastLSHTt+dDgcF/fo0aFDp4R4T01trVizcc4EjDFOSkrOzs6OFuMxTHORm5v7+qJFw4dfHmsc3n33'
+              'XcZYOBxmjK1bt+6SSy5p2bLVbbfdFgwGDUJ0XWeM5eTkXHftda1btx41atTh7MP8Z2tra5OTk7lIBl56aUlJyb///e/MzEyHw+qw'
+              'WwYPHpyfn28YBqV05cpI0cCXXnqJj2bx43lnyZIpk6dMGD/eYbenpaZ26tRp7dq1/KNVq1a1b9+hR/funTp2lGUZYjqimzZt4tus'
+              'WLGcnwU/kenTp/P3c3JybDEWOCkpqaIiMpY2bdo0APAkeQoKCnmOK8bY9h+2jxgxvFVaWpcuXebMmWNejS1bNvNf4IetquGGhsD4'
+              'ceOssowBUlNT+aWjlGYfzrbZrDy0G9vx5kZs2vS78wvKDhw68vH6z51OJ8Y4NTV12w+7du85eORo4fjxE8yAn0VR1rz/UfbhvIOH'
+              'clasfC8jIxMAEEDHTp3Xfbxh/4HsvIKSmTP/yc967bpP8/JLDhzKOZiVc9utd/A0JgMHDf7wo08KCsv3HzxcVFK5YuVq3p/99+wn'
+              'q6rryytq5y94HQB69Oh1NLf4aG5h9pG89PR0frRud9yMu+995NF/XADd4PN+GKltmzarVq3kDZQr2ZQNl0d8fDwPgSxbuoy3woKC'
+              'AqfTaf7O66+9zhjjyeIGDxpkGrTrr7+eMcafCwMHDgQAiyxLADZbTBQEAQD88Y9/5Lvbf2C/y2E3lRAKhShjf/nLX070HZYuWcK/'
+              'snDhwpOd2qZNm82z4E2f+5OmgLMPZ/OQDN/e4/FUVkYEPH36NABISEgsKCjgZ33kyBGPxxO7l+efe54/ZQxi9OjRPS7OVVdXx3OG'
+              '3HbbbY2GK0pKSvgvXzn6ykaONBez3Wbb+NlX+/Zn5xWUTp9xj+liPPHkc9lHCvbuz16ydIU5Z65Hj1579h7auWvf9h27WyQnxe6r'
+              'TZs2O3bu3b3n4Kcbv0QIdeve4/CR/N17D+YXlk+56ebYLRMTE7/9bntWdu7RvOI3Fr/D3/zXv2aVllcXl1S+Om8BAPTs2ftoblH2'
+              '4dyjuYW333Fny5YtY5878kki3sKFPhtw37iwqOjGGyf37Nlz/PjxQ4cM6dGrV0pyMkQT0Nxwww2EkJtuuskcOEUIbd68ORAIWK1W'
+              'LvjtP26/7fbbrBZrbu7RH3fu4CMolNKDBw9qmsY1Y7NZAUAzCABcPXLU2HHjMzIyFEUhlJaVlsbFxUXGNiSZP895tVGr1Zqfl/fK'
+              'K6+YozKEEEVRDMPAMSFrPqoRO1zEMf9sZCVMdxohHPuRhDFAZACMB2YoJZREgkZL3nmntrbWarVqmsaHrObOnTPj7hkWiwVjnJnZ'
+              'HgAlJCRw73306NEDBw7EEuYVyzRNp5TyQhP9+/X/bONnsbEfPgVq0JBhrdq0DTYENF1b/8laAOA9hffff/f6MWNCwWCv3n369Omz'
+              'c+dOAOjarZskS6qq+vy+2++aLmOZMAqAeOL4em+9y+nyJHpSklM6dGhvtVlVVS0uLlz/yVpzJElRlLq6ug0bPrnl1jvDqmpE8xmo'
+              'YS2shgEBUAoAeUdzjuYcubhnr5rq6kce/eedd00vLCg8dOjA1i2bv/zyCz7OJAR8zvrAZoxq7969e/fuBYC0tNR+fftdP2bM1KlT'
+              'eZzzxsk3PvPMM3v27JHliGb8fr+ZZY47yZE4bTBk6AZvl9ySG7ohR2Y+YACIi3O/9ebb48aP/dmoOI+ahg0CAGastaioiBKCJUnX'
+              'dXNLnvAx+hgy62DTRgNC5gFTRs3xz+MCvxgrisJnjEZHiSPbmDMxzVy1ZeXlZlIuvru6urrKykqe4M7hdHoSk8yR6okTJ57syvOU'
+              'muawLUSruo0dN9HQdYOQYDDw0MMzGU/nBWCxWr31XgCwA7rmuut5ON3j8QAgTdcTEhJvufUuwzAkjCUp8gBqaPATSl0ulzs+TpZk'
+              'XdMNQisrKwOBICGE79QwCJak0pIyTdN0QzfzlCCE+PXlt9UfaHjggXtfemVep06diWEkJ6UkJ6X06dNv8pTf//TTzocevC83N/f8'
+              'DUSfxwI27Qx//PNwpWEY5eUVn6xf/8n69du2/bB48RvEIBjhnj177tmzx7zHlP187jVFUY6btQOIZ2oEALvVAgAPP/zwuPFjdV1n'
+              'DD784IMD+/fxStvdu3cbN258pFlHjFLk2hJKWLSJx47ZmgPCGEcmXZgjVXBCaRVyfMTIHAjlJt38OqEUGOL5pflXLRaLEt2Ry+Xi'
+              'cxjMCWFWqy0uLp5SgrFEdF3TwgghAMw7836/n1KGEEMIYywxxhRFliXpm2++NkXLj58Qo2fPngMGDGjw+xkDSVb6X3JpJLcmQoyx'
+              'QDDIKHi9vsGDh6Wnp5eVlWlhlVIiYVxbU/Ph+2t4XmtZlhgAY4ARUmQFy7imurq6pjoYUlU1lJqampbWori4lAcmJQlrmpaR2V7T'
+              'dGIQSikC4Jda13UGjFAKAJIs79u3b+z111732+sv6d+/deu26a1aJ3mSgoGG/v0HzH7imT/98SZdJ8ICnwMLzBizWq2ff/752rVr'
+              'n3/+eXPMUJZlTdP27NnN47eMMRnjqIHiDf+Y7xobTWVwXH4ZLGGEI3o2dB0ARo8eTShVFOW111678847zS9OnDiRR2gwxhYJa1EL'
+              'zCPDjewq//GYQipmEQV66kFvOH6NHmMsOTnZ4XAEg0EJS5quXXzxxZ6kRMPQFUWRJMz3bj4Fxo4b++KLL3L/mf/mDTfckJAQbxgG'
+              'xnDkyJHCoqJgIGi12THGS5Ys2bBhw6n7L9FzYQBw7XXXy7LS0BBwOh0YY0PXCSHRcoRMkmSGQQ2rySkpV46++u23FmdnZ6uqahBD'
+              'VpR5r75UV+892Y7y8/K8Xi+jxOWO+8PUW5984t/clyGEDBo06Iorr/T5vA6HgxDCogemaRpjEAprPDCGEfj9vhXLl65YvlSWpJQW'
+              'qeMnTLz99rsqyss7dOqUmppeWHi+jgbj81e9CCGXy7Vs+fKhQ4c+99xz6z5eN+qKK9xuN09F3rVrlxf+7/9MN2/P3j0QnZcDJ6xQ'
+              'PfY+pbHxVYSObRlQwwDgcDj5xnV1tebXPR7P/fffzxsrxrxGWaQPfKJ0WbT+AndlGWNDhgxNS0uTJNyuXbtGA5JmPU7eYTY/zcnJ'
+              '4dWM4uPjn3/++eTkZELJxRf3eOXlV7ipNN1v3TAIoXywatjQYa+88kqiJ5EQAsBuvPHGp59+mhfg3r1794EDB2tr67786ktJQoZh'
+              'vPHGGwMH/sY8kmHDhuXn5z/zzDMWq5XPfDzmrxKSmOi59DdD6mrr7A7HyhXLb7vlD/fMuOueGXfNmH77tLtunTH9zjvu+NMP2763'
+              '2x3eeu9ll41QFOWnn34qLS3FCNvs9n/NeiotLc3s7Q8fMWr5qjUDBlzKPYiiosJNm750utwVFeXXXjf2xZfm/vb6MSNGjvrL/Q8+'
+              '/cwLAIhXdTEvs67rRiQVvsFP/O57/jL7iaf46JpBSFlZ6epVK/2BIKFUC2vn9SCSfF6b35SUlBEjhgNAOKxdd+111117XVFRUVFR'
+              'odPhuqjLRTabTVVVm8327urVP+3ew+9lJIVy1EGNWLZoyAcdP+NS1w1DN4hCEEI2iwUAjhw53LVrF1XVZsy4x+2OO3zkcHpa+vhx'
+              '4zt17sTDXbpu8D4wxqhRn9b0jfnfBw8eRAiFw+GuXbvyydt2m61fv361dXXmMdDIaDCPTgEPiSOEvv766/z8gnbt2mqaPnXq1Cuu'
+              'uLKisuKizp0dDgchjFLuRhLuqLOYdM333HPP2DHjsg9np6Qk9+rVyyCUUYoQmjlzpm4YGON//v3vw4cPd7lcaWlpX321acvWLaWl'
+              'pe3atRs2dJgsyw899JAsSQ88+KAsy/wBxPsvI0ddkZSU7PXWh8Lq0qVvVVdVnXjLVq9e2bf/AK/Xm5GZOWTokE1fbVowb+5jjz/h'
+              '83p79Oo9b8GifXv3+Bv8GRntu3TtKknKCy/NvXvabfv27ZNlec7LL3Tq2CmzfYe6utq+/fr1638JJUSxWCmltTU1Nrtd13U1rEWv'
+              'M+i6DggUSeJzRW67c3o4rPbo1Xfnju0FBflWq23YsMsoJTabrTi3qLKiwpymLgR8VuPPeXl5Ay4ZsGjR65dddrk5AhE7T9hms23c'
+              'uPH2227jwRu7w861IR2/pA7jyJIDh8MJjJpLFBBCDqeDf6QoFgCYNWvW5ZdfHhcXB2CZPn26+QvffPPNkCFDAMBus/GWYE6lPnHi'
+              'Lj/4d95+++4ZM1q3aQMArVq14nUAM9u3r92503Tn3HHu2L1zHUqSFAgEHnnkbytWrLBYFEpZy5bpLVumA8DWrVs7duzI17JHnAiM'
+              '3G4nn2X14YcfDhkyrE3b1m3ato4OomCQ8MxHH12/fr0sy4yx3Xv3Xn/99cuXL09LS7PZbKOvHB175Lv37Fm6bBkPPXDXxjCIxWK9'
+              '+toxuq4nepI+/WRtdVWVxWKJ7ZhweezatSM/L7ddu3YYS1dfc/2WzZs3bFgvK8q99z4gS3JiYtKIUaOBRUJ6CNBnGzcUFhbxG1FV'
+              'VfXgg3/+64OP9urTByOJMkYoC/l8q1evtFosf5h6i65rmhYRsN1us9lsBiEIYwAIh9XCgoKUFqnpaeljx05ECChjWliTJEkNhV56'
+              '8flwOCyCWOdGwwihnJyc4cNHTJo0acqUKX369k1OSrZYLJRSr7f+0KGsJUveeeftt41ovZ9DWVkdOnaUsFRQkB/TF4bampoDBw4Q'
+              'Qo4cORJb45NSunv3bqvVahhGWUU5AOzcufPyy4fPnj1rwIDfuFxOTdPy8vOef/b53Xt2L1++HBDKO3qUm/ejR3P37d+PAA4ePBjr'
+              'S0fDvFJZefmIkSNmz35i6NBhcXHucDh86NChYDBoWgOE0KGDB+12OwA6fDjb/C6P261cuTIcDj/yyCPdu3dXFKWiouL9Ne8/9q/H'
+              'Fi9e3PmizowybgbDqrp9+48tW6YjhBYuXDhr1uPPP/9C7969XS5XQ0Ng+/YfXn755Q0bNiiyzE8cY7xp06ZLL730vvvuu+aaa9LT'
+              '0yVJUsPh3KNHV727asH8BYFAwGzuCCHGaMdOnTDAgQP7bTbb2o8+AEAGIfzuxAyDSbqmfbp+3dXX/La+vg4hKSUltbKy4uN1Hx3O'
+              'PjR+4o1du/VwOpyShMNhNS8vb8Onn2zZ/CXfBV96VVJcct99M7p1v7hjx05xcfHe+rrDh7Oys7P/MPUWXiHKDDrk5+fv37+fARQW'
+              'FALApk2bdu36acy4CUMGD0tPT5cVmVDq9zcc2L9vxbK3jx7NOa/nQp/3CyNj1/S5XK7U1FS73W4YRnV1dXV1NZxQlyjiJLOInY11'
+              'm08sC8INV2zOdPNmp6amxSfEh8Ph0pJiXY+MJbKorxv9NTATdJ2sFwAASR5PosfTEAiUl5XFvo+jbjP8XO4Oc8FjRkaG1WotKyvj'
+              'VcWiZcKBMYhtlwhAVhQe/mnZsmV8fLzX6y0tLY09KTM6ze2nRVFS09NtNlsg0FBaUtroCpjHoyhKtIIhOXXM4piqEZIwNkcQAMBi'
+              'tSYkJCqyzKdVmqdvfsXj8fj9fnMozuSJp56/ZMClkiR98vGH//f8s3wkDyOMEGZAubNjnp3Hk8Sn0Pp8XlUNgcib1Uz42dxXTTRJ'
+              '3Zz0H7v3M/JT/+la80b7PZ0EYI22OVmeg5+9dNLPLY0+2eD8fxTOOGHlIIpdeIgQstsdr8xd8PSzL3Tt1s0cfrNarRMm3vDJhq/e'
+              'e//jr7Z8P3zEKDhJvpHI6aBfuI/CAjeL0PRx8d6TtLATPzpZGOMU28cWNzrJlig2jn3qw/5PDzi2ITY631/8yqn3eIpzbNJ712iY'
+              'LdbgP/DXR66+5jqfr55Rmpt7tKiwEEtSxw4d22W0b2hoSEj07N+35++P/tWcTvuf7uU8Nl0XmCk+m9lkz+COfs3v/HeHcZpfaQ6p'
+              'eRFCuqa1bds2Pt5DCEtKTs7M7NC2XYbT5SaExMUlZGUdfPrJWTwHy//a0iKR7EtwHjhWjDG73T70shGX9L8kPb2lzW6nlKpquKa2'
+              'ZtfOH7/47NNQKHT+DgUJAQsucGJDTW6Xy+FwUsaCwWAg0HDiBgKBoDnaYT5pvPGbkvQ/fVlEyxCcd0o+I7EDgUAgEAgEAoFAIBAI'
+              'BAKBQCAQCAQCgUAgEAgEAoFAIBAIBAKBQCAQCAQCgUAgEAgEAoFAIBAIBAKBQCAQCAQCgUAgEAgEAoFAIBAIBAKBQCAQCAQCgUAg'
+              'EAgEAoFAIBAIBAKBQCAQCAQCgUAgEAgEAoFAIBAILmz+HzW2RY7S2Y5OAAAAAElFTkSuQmCC'
+            ))}
+          for name,(digest,data) in assets.items():
+              blob=base64.b64decode(data,validate=True)
+              assert hashlib.sha256(blob).hexdigest()==digest
+              p=res/'drawable-nodpi'/name; p.parent.mkdir(exist_ok=True)
+              assert not p.exists(), str(p)
+              p.write_bytes(blob)
+          label=res/'values/aegis_branding.xml'; assert not label.exists()
+          label.write_text('<resources><string name="aegis_brand_name" translatable="false">SmartTube Aegis</string></resources>\n')
+          # Change only presentation attributes. Existing exported flags and all other attributes remain untouched.
+          brand={'label':'@string/aegis_brand_name','icon':'@drawable/aegis_launcher_icon','banner':'@drawable/aegis_tv_banner'}
+          report=['SmartTube Aegis branding; existing app package and code retained.']
+          for p in sorted(base.rglob('AndroidManifest.xml')):
+              original=p.read_text(); before=ET.fromstring(original)
+              app=before.find('application')
+              if app is None: continue
+              is_main=p==main
+              old_replace=app.get(T+'replace')
+              if is_main:
+                  # Round 21 already defines tools:replace for security attributes.
+                  # Preserve its existing entries; add only the conflicting label.
+                  root_tag=re.search(r'<manifest\b[^>]*>',original)
+                  assert root_tag, 'Missing manifest root'
+                  ns=re.search(r'\bxmlns:tools\s*=\s*(["\'])(.*?)\1',root_tag[0])
+                  if ns:
+                      assert ns[2]=='http://schemas.android.com/tools'
+                  else:
+                      assert old_replace is None, 'Unexpected tools namespace prefix'
+                      original=original[:root_tag.end()-1]+' xmlns:tools="http://schemas.android.com/tools"'+original[root_tag.end()-1:]
+                  assert app.get(T+'selector') is None, 'Unexpected scoped merge marker'
+                  old_items=[x.strip() for x in (old_replace or '').split(',') if x.strip()]
+                  new_replace=old_replace if 'android:label' in old_items else (old_replace+',' if old_replace else '')+'android:label'
+              def replacement(m):
+                  tag=m.group(0); kind=m.group(1)
+                  if kind=='application':
+                      keys=list(brand) if is_main else [k for k in brand if re.search(r'\bandroid:'+k+r'\s*=',tag)]
+                      if re.search(r'\bandroid:roundIcon\s*=',tag): keys.append('roundIcon')
+                  else:
+                      n=re.search(r'\bandroid:name\s*=\s*(["\'])(.*?)\1',tag)
+                      if not n or n[2].rsplit('.',1)[-1] not in ('SplashActivity','SplashActivityAlt'): return tag
+                      keys=['label','icon']
+                      if kind=='activity' and re.search(r'\bandroid:banner\s*=',tag): keys.append('banner')
+                  for k in keys:
+                      value=brand['icon'] if k=='roundIcon' else brand[k]
+                      pat=r'\bandroid:'+k+r'\s*=\s*(["\'])(.*?)\1'
+                      matches=list(re.finditer(pat,tag)); assert len(matches)<=1
+                      if matches: tag=re.sub(pat,'android:'+k+'="'+value+'"',tag,count=1)
+                      else: tag=re.sub(r'(\s*/?>)$',' android:'+k+'="'+value+'"'+r'\1',tag,count=1)
+                  if is_main and kind=='application':
+                      pat=r'\btools:replace\s*=\s*(["\'])(.*?)\1'
+                      matches=list(re.finditer(pat,tag)); assert len(matches)<=1
+                      assert bool(matches)==(old_replace is not None), 'Unexpected merge marker syntax'
+                      if matches: tag=re.sub(pat,lambda _: 'tools:replace="'+new_replace+'"',tag,count=1)
+                      else: tag=re.sub(r'(\s*/?>)$',lambda m: ' tools:replace="'+new_replace+'"'+m[1],tag,count=1)
+                  return tag
+              changed=re.sub(r'<(application|activity-alias|activity)\b[^>]*>',replacement,original)
+              if changed==original: continue
+              after=ET.fromstring(changed)
+              if is_main:
+                  new_app=after.find('application')
+                  assert new_app.get(T+'replace')==new_replace, 'Label merge marker not applied'
+                  # Validate all other attributes against the original including earlier merge rules.
+                  if old_replace is None: new_app.attrib.pop(T+'replace')
+                  else: new_app.set(T+'replace',old_replace)
+                  report.append('PASS: application label merge override added; prior tools:replace entries preserved: '+str(old_replace))
+              # Validate the full XML tree excluding ONLY explicitly authorised attributes on targeted nodes.
+              def canonical(e):
+                  a=dict(e.attrib)
+                  if e.tag=='application' or (e.tag in ('activity','activity-alias') and a.get(A+'name','').rsplit('.',1)[-1] in ('SplashActivity','SplashActivityAlt')):
+                      for k in ('label','icon','banner','roundIcon'): a.pop(A+k,None)
+                  return (e.tag,sorted(a.items()),(e.text or '').strip(),[canonical(x) for x in e])
+              assert canonical(before)==canonical(after),'Unexpected manifest modification: '+str(p)
+              p.write_text(changed)
+              report.append(f'{p}: presentation attributes only; SHA256 {hashlib.sha256(p.read_bytes()).hexdigest()}')
+          app=ET.parse(main).getroot().find('application')
+          assert app is not None and all(app.get(A+k)==v for k,v in brand.items())
+          for name,(digest,_) in assets.items(): report.append(name+' SHA256 '+digest)
+          report.append('Splash activity/theme implementation not changed; review existing launch resources separately.')
+          Path('review/AEGIS-BRANDING.txt').write_text('\n'.join(report)+'\n')
+          print('\n'.join(report))
+          # Record exact tracked licence/notice candidates for later distribution review; not a compliance verdict.
+          tracked=subprocess.check_output(['git','ls-files','--recurse-submodules','-z']).decode().split('\0')
+          licenses=[x for x in tracked if re.match(r'(?i)^(licen[cs]e|copying|notice|copyright)([._-].*)?$',Path(x).name)]
+          Path('review/LICENCE-INVENTORY.txt').write_text('Tracked licence and notice candidates (not a completed licence review):\n'+'\n'.join(sorted(set(licenses)))+'\n')
+          BRANDPY
+      - name: Inventory build classpaths
+        id: buildinventory
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/buildinventory.sh"
+      - name: Recheck build advisories
+        id: buildosv
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/buildosv.sh"
+      - name: Resolve runtime dependencies
+        id: resolve
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/resolve.sh"
+      - name: Verify runtime versions
+        id: versions
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/versions.sh"
+      - name: Compile first unsigned candidate
+        id: compile
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/compile.sh"
+      - name: Inspect first APKs
+        id: inspect
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/inspect.sh"
+      - name: Inventory runtime artifacts
+        id: artifacts
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/artifacts.sh"
+      - name: Hash runtime inputs
+        id: deep
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/deep.sh"
+      - name: Compare baseline and inventory full fresh Maven cache
+        id: inputs
+        run: |
+          python3 - <<'PY' 2>&1 | tee review/input-verification.log
+          import hashlib, os, re, collections
+          from pathlib import Path
+          r=Path('review'); base=Path(os.environ['RUNNER_TEMP'])/'round24-evidence'
+          log=r/'INPUT-DIAGNOSTICS.txt'
+          def note(msg):
+              print(msg,flush=True)
+              with log.open('a') as f: f.write(msg+'\n')
+          log.write_text('Round 24 baseline and cache checks\n')
+          def require(ok,msg):
+              if not ok:
+                  note('FAIL: '+msg)
+                  raise SystemExit(1)
+              note('PASS: '+msg)
+          def rows(path):
+              result=set()
+              for line in path.read_text().splitlines()[1:]:
+                  if not line.strip(): continue
+                  fields=tuple(line.split('  '))
+                  if len(fields)!=3 or not re.fullmatch(r'[0-9a-f]{64}',fields[0]): require(False,'Invalid inventory row: '+path.name+' '+line)
+                  result.add(fields)
+              return result
+          def compare(label,observed,expected,count=None):
+              if count is not None: require(len(observed)==count and len(expected)==count,f'{label}: expected {count}, observed {len(observed)}, baseline {len(expected)}')
+              for row in sorted(expected-observed): note(label+' missing: '+str(row))
+              for row in sorted(observed-expected): note(label+' unexpected: '+str(row))
+              require(observed==expected,label+' identical to baseline')
+          build=rows(r/'BUILD-HASHES.txt'); runtime=rows(r/'ARTIFACT-HASHES.txt')
+          compare('Build artifacts',build,rows(base/'23/BUILD-HASHES.txt'),166)
+          compare('Runtime artifacts',runtime,rows(base/'21/ARTIFACT-HASHES.txt'),113)
+          compare('Runtime coordinates',set((r/'RUNTIME-VERSIONS.txt').read_text().splitlines()),set((base/'21/RUNTIME-VERSIONS.txt').read_text().splitlines()))
+          cache=Path(os.environ['GRADLE_USER_HOME'])/'caches/modules-2/files-2.1'; allrows=set(); short=0
+          require(cache.is_dir(),'Fresh Maven cache exists')
+          for p in sorted(cache.rglob('*')):
+              if not p.is_file(): continue
+              parts=p.relative_to(cache).parts
+              if len(parts)!=5: require(False,'Unexpected cache path: '+str(p.relative_to(cache)))
+              g,a,v,h,n=parts
+              if not re.fullmatch(r'[0-9a-f]{1,40}',h): require(False,'Invalid cache hash directory: '+str(p.relative_to(cache)))
+              with p.open('rb') as f:
+                  sha1=hashlib.sha1(); sha256=hashlib.sha256()
+                  for chunk in iter(lambda:f.read(1024*1024),b''):
+                      sha1.update(chunk); sha256.update(chunk)
+              # Gradle cache directory keys may omit leading zero digits.
+              if sha1.hexdigest()!=h.zfill(40): require(False,'Cache SHA1 directory/content mismatch: '+str(p.relative_to(cache)))
+              short+=len(h)<40
+              allrows.add((sha256.hexdigest(),g+':'+a+':'+v,n))
+          note(f'Cache files: {len(allrows)}; valid short SHA1 directory names: {short}')
+          for row in sorted((build|runtime)-allrows): note('Missing audited cache input: '+str(row))
+          require((build|runtime)<=allrows,'Audited files all present in fresh cache')
+          require(bool(allrows) and len(allrows)<3000,'Cache inventory within bounds')
+          by=collections.defaultdict(set)
+          for h,c,n in allrows: by[c,n].add(h)
+          for key,digests in sorted(by.items()):
+              if len(digests)!=1: note('Conflicting hashes: '+str(key)+' '+str(sorted(digests)))
+          require(all(len(v)==1 for v in by.values()),'No conflicting hashes for coordinate/filename')
+          (r/'FULL-INPUT-HASHES.txt').write_text('SHA256  coordinate  filename\n'+'\n'.join('  '.join(x) for x in sorted(allrows))+'\n')
+          (r/'INPUT-BASELINE.txt').write_text(f'PASS: {len(build)} Round 23 build artifacts and {len(runtime)} Round 21 runtime artifacts unchanged.\nFresh Maven cache files to compare: {len(allrows)}\nValid short SHA1 directory names: {short}\n')
+          print((r/'INPUT-BASELINE.txt').read_text())
+          PY
+      - name: Verify fresh Maven binary and metadata inputs
+        id: origins
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])/'round24-scripts/origins.sh'; s=p.read_text()
+          assert s.count("r/'BUILD-HASHES.txt'")==1
+          s=s.replace("r/'BUILD-HASHES.txt'","r/'FULL-INPUT-HASHES.txt'")
+          assert s.count("('.jar','.aar','.zip')")==1
+          s=s.replace("('.jar','.aar','.zip')","('.jar','.aar','.zip','.pom','.module','.xml','.klib','.apk','.so','.exe')")
+          # The original engine check expected exactly two binary rows, not POM/module rows.
+          old="engines=[x for x in results if x[1] in ('com.eclipsesource.j2v8:j2v8:6.3.4','org.conscrypt:conscrypt-android:2.10.0')]"
+          new="engines=[x for x in results if (x[1],x[2]) in {('com.eclipsesource.j2v8:j2v8:6.3.4','j2v8-6.3.4.aar'),('org.conscrypt:conscrypt-android:2.10.0','conscrypt-android-2.10.0.aar')}]"
+          assert s.count(old)==1
+          s=s.replace(old,new)
+          # This exact plugin marker is published by the official Gradle Plugin Portal.
+          old_hosts="if u.scheme!='https' or u.netloc not in {'repo.maven.apache.org','dl.google.com'}: raise ValueError('Unapproved redirect')"
+          new_hosts="if u.scheme!='https' or u.netloc not in ({'repo.maven.apache.org','dl.google.com'} | ({'plugins.gradle.org','plugins-artifacts.gradle.org'} if urllib.parse.urlsplit(req.full_url).netloc in {'plugins.gradle.org','plugins-artifacts.gradle.org'} else set())): raise ValueError('Unapproved redirect')"
+          assert s.count(old_hosts)==1
+          s=s.replace(old_hosts,new_hosts)
+          old_roots="for root in ([google,central] if g.startswith(('androidx.','com.android.','com.google.android.')) else [central,google]):"
+          new_roots="for root in (['https://plugins.gradle.org/m2/'] if (coord,name)==('com.google.protobuf:com.google.protobuf.gradle.plugin:0.9.5','com.google.protobuf.gradle.plugin-0.9.5.pom') else ([google,central] if g.startswith(('androidx.','com.android.','com.google.android.')) else [central,google])):"
+          assert s.count(old_roots)==1
+          s=s.replace(old_roots,new_roots)
+          p.with_name('full-origins.sh').write_text(s)
+          PY
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/full-origins.sh"
+      - name: Enforce verified metadata and perform clean second build
+        id: rebuild
+        run: |
+          python3 - first <<'GENPY'
+          import hashlib, os, sys, re
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])/'round24-generated'; root.mkdir(exist_ok=True)
+          phase=sys.argv[1]; data={}
+          for p in Path('.').rglob('BuildConfig.java'):
+              if 'build' not in p.parts or 'generated' not in p.parts or not p.is_file(): continue
+              if p.stat().st_size>200000: continue
+              data[p.as_posix()]=p.read_text(errors='replace')
+          import json, difflib
+          (root/(phase+'.json')).write_text(json.dumps(data,sort_keys=True))
+          if phase=='second':
+              a=json.loads((root/'first.json').read_text()); b=data
+              lines=[f'Generated BuildConfig.java: first {len(a)}, second {len(b)}']
+              changed=sorted(k for k in a.keys()|b.keys() if a.get(k)!=b.get(k)); lines.append(f'Changed files: {len(changed)}')
+              for k in changed[:30]:
+                  lines.extend(list(difflib.unified_diff(a.get(k,'').splitlines(),b.get(k,'').splitlines(),fromfile='first '+k,tofile='second '+k,n=2))[:80])
+              Path('review/GENERATED-CODE-DIFFERENCES.txt').write_text('\n'.join(lines)+'\n')
+          GENPY
+          python3 - <<'PY'
+          import collections, re, xml.etree.ElementTree as E, shutil, os
+          from pathlib import Path
+          r=Path('review'); rows=[tuple(x.split('  ')) for x in (r/'FULL-INPUT-HASHES.txt').read_text().splitlines()[1:]]
+          verified={(c,n,detail.rsplit(' | ',1)[-1]) for status,c,n,detail in (x.split('\t',3) for x in (r/'ORIGIN-COMPARISON.tsv').read_text().splitlines()[1:]) if status=='MATCH'}
+          root=E.Element('verification-metadata',{'xmlns':'https://schema.gradle.org/dependency-verification'})
+          conf=E.SubElement(root,'configuration'); E.SubElement(conf,'verify-metadata').text='true'; E.SubElement(conf,'verify-signatures').text='false'
+          components=E.SubElement(root,'components'); grouped=collections.defaultdict(dict)
+          for digest,coord,name in rows:
+              assert re.fullmatch('[a-f0-9]{64}',digest) and (coord,name,digest) in verified
+              grouped[coord][name]=digest
+          for coord,artifacts in sorted(grouped.items()):
+              group,name,version=coord.split(':'); c=E.SubElement(components,'component',{'group':group,'name':name,'version':version})
+              for file,digest in sorted(artifacts.items()):
+                  a=E.SubElement(c,'artifact',{'name':file}); E.SubElement(a,'sha256',{'value':digest,'origin':'Round 24 canonical repository comparison'})
+          p=Path('gradle/verification-metadata.xml'); assert not p.exists(); E.indent(root); E.ElementTree(root).write(p,encoding='utf-8',xml_declaration=True)
+          (r/'verification-metadata.xml.txt').write_bytes(p.read_bytes())
+          first=Path(os.environ['RUNNER_TEMP'])/'round24-first-apks'; first.mkdir()
+          for p in r.glob('*.apk'): shutil.move(p,first/p.name)
+          assert len(list(first.glob('*.apk')))==4
+          PY
+          fresh="$RUNNER_TEMP/round24-strict-home"
+          mkdir -p "$fresh/init.d"
+          cp "$GRADLE_USER_HOME/init.d/round23-build-only.gradle" "$fresh/init.d/"
+          export GRADLE_USER_HOME="$fresh"
+          printf 'GRADLE_USER_HOME=%s\n' "$fresh" >> "$GITHUB_ENV"
+          bash "$RUNNER_TEMP/round23-retry.sh" review/strict-clean.log "$RUNNER_TEMP/round24-gradle.sh" clean --no-daemon --console=plain --no-parallel --max-workers=1
+          test ! -d smarttubetv/build/outputs/apk || test -z "$(find smarttubetv/build/outputs/apk -name '*.apk' -print -quit)"
+          bash "$RUNNER_TEMP/round23-retry.sh" review/strict-build.log "$RUNNER_TEMP/round24-gradle.sh" :smarttubetv:assembleStfdroidRelease --rerun-tasks --no-daemon --console=plain --no-parallel --max-workers=1 --stacktrace
+          tail -n 30 review/strict-build.log
+          ! grep -Fq 'Module was compiled with an incompatible version of Kotlin' review/strict-build.log
+      - name: Inspect strict rebuilt APKs
+        id: inspect2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/inspect.sh"
+      - name: Compare unsigned APK reproducibility
+        id: reproduce
+        run: |
+          python3 - <<'PY'
+          import os, hashlib, zipfile
+          from pathlib import Path
+          r=Path('review'); first=Path(os.environ['RUNNER_TEMP'])/'round24-first-apks'
+          def sha(p):
+              with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+          def entries(p):
+              with zipfile.ZipFile(p) as z:
+                  d={}
+                  for i in z.infolist():
+                      assert i.filename not in d, 'Duplicate ZIP entry: '+i.filename
+                      with z.open(i) as f: d[i.filename]=hashlib.file_digest(f,'sha256').hexdigest()
+                  return d
+          names={p.name for p in first.glob('*.apk')}; assert len(names)==4 and names=={p.name for p in r.glob('*.apk')}
+          lines=['Two builds on same runner, separate Gradle homes, clean tasks, strict verification on second. Not independent machine reproducibility.']; bad=0; exact=0
+          for name in sorted(names):
+              a,b=first/name,r/name; same=sha(a)==sha(b); exact+=same
+              x,y=entries(a),entries(b); diff=sorted(k for k in x.keys()|y.keys() if x.get(k)!=y.get(k)); bad+=bool(diff)
+              lines.append(f'{name}: '+('BYTE IDENTICAL' if same else 'ZIP BYTES DIFFER')+f'; changed entry contents: {len(diff)}')
+              lines.extend('  '+k for k in diff)
+          lines += [f'Byte-identical variants: {exact}/4',f'Entry-content-identical variants: {4-bad}/4','Differing ZIP metadata alone is not byte reproducibility.']
+          (r/'REPRODUCIBILITY.txt').write_text('\n'.join(lines)+'\n'); print('\n'.join(lines))
+          # Record differences and still execute regression tests; final gate requires entry equality.
+          if bad: (r/'REPRODUCIBILITY-REVIEW.txt').write_text('REVIEW REQUIRED: APK entry contents differ\n')
+          PY
+          python3 - second <<'GENPY'
+          import hashlib, os, sys, re
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])/'round24-generated'; root.mkdir(exist_ok=True)
+          phase=sys.argv[1]; data={}
+          for p in Path('.').rglob('BuildConfig.java'):
+              if 'build' not in p.parts or 'generated' not in p.parts or not p.is_file(): continue
+              if p.stat().st_size>200000: continue
+              data[p.as_posix()]=p.read_text(errors='replace')
+          import json, difflib
+          (root/(phase+'.json')).write_text(json.dumps(data,sort_keys=True))
+          if phase=='second':
+              a=json.loads((root/'first.json').read_text()); b=data
+              lines=[f'Generated BuildConfig.java: first {len(a)}, second {len(b)}']
+              changed=sorted(k for k in a.keys()|b.keys() if a.get(k)!=b.get(k)); lines.append(f'Changed files: {len(changed)}')
+              for k in changed[:30]:
+                  lines.extend(list(difflib.unified_diff(a.get(k,'').splitlines(),b.get(k,'').splitlines(),fromfile='first '+k,tofile='second '+k,n=2))[:80])
+              Path('review/GENERATED-CODE-DIFFERENCES.txt').write_text('\n'.join(lines)+'\n')
+          GENPY
+          python3 - <<'DEXPY'
+          import collections, difflib, hashlib, os, re, shutil, struct, subprocess, zipfile
+          from pathlib import Path
+          r=Path('review'); temp=Path(os.environ['RUNNER_TEMP']); first=temp/'round24-first-apks'
+          work=temp/'round24-dex-diagnostics'; work.mkdir()
+          report=r/'DEX-DIAGNOSTICS.txt'; lines=['DEX difference triage only; not a proof of semantic equivalence.']
+
+          def digest(b): return hashlib.sha256(b).hexdigest()
+          def strings(b):
+              assert b[:4]==b'dex\n' and len(b)>=112,'Unsupported DEX header'
+              n,off=struct.unpack_from('<II',b,56); assert off+4*n<=len(b)
+              out=[]
+              for i in range(n):
+                  pos=struct.unpack_from('<I',b,off+4*i)[0]
+                  for _ in range(5):
+                      byte=b[pos]; pos+=1
+                      if byte<128: break
+                  else: raise ValueError('Invalid string length')
+                  end=b.index(b'\0',pos); out.append(b[pos:end])
+              return collections.Counter(out)
+
+          def shown(b): return repr(b[:240].decode('utf-8','backslashreplace'))+(' [truncated]' if len(b)>240 else '')
+
+          def classes(path):
+              # Keep raw disassembly (including addresses) for triage; hashes are not semantic hashes.
+              text=path.read_text(errors='replace'); blocks=re.split(r'(?m)(?=^Class #\d+\s*[-:]?)',text)
+              out={}
+              for block in blocks:
+                  m=re.search(r"(?m)^\s*Class descriptor\s*:\s*'([^']+)'",block)
+                  if m:
+                      assert m[1] not in out,'Duplicate class descriptor'
+                      out[m[1]]=block
+              assert out,'No class blocks parsed from dexdump'
+              return out
+
+          def compare(a,b,label):
+              lines.append(f'{label}: first SHA256 {digest(a)}; second SHA256 {digest(b)}')
+              x,y=strings(a),strings(b); removed=x-y; added=y-x
+              lines.append(f'String table differences: removed {sum(removed.values())}, added {sum(added.values())}')
+              for prefix,items in [('FIRST ONLY',removed),('SECOND ONLY',added)]:
+                  for item,count in sorted(items.items())[:40]: lines.append(f'  {prefix} {count} {shown(item)}')
+              tag=digest(a+b)[:16]; paths=[]
+              for phase,data in [('first',a),('second',b)]:
+                  dex=work/(tag+'-'+phase+'.dex'); dex.write_bytes(data); out=dex.with_suffix('.dump')
+                  with out.open('w') as f: subprocess.run([str(dexdump),'-d',str(dex)],stdout=f,stderr=subprocess.PIPE,check=True,timeout=120)
+                  paths.append(out)
+              c,d=map(classes,paths); missing=sorted(c.keys()-d.keys()); new=sorted(d.keys()-c.keys()); changed=sorted(k for k in c.keys()&d.keys() if c[k]!=d[k]);
+              lines.append(f'Class descriptors: first {len(c)}, second {len(d)}, removed {len(missing)}, added {len(new)}; raw disassembly blocks changed {len(changed)} (may include offsets/order)')
+              for prefix,items in [('REMOVED CLASS',missing),('ADDED CLASS',new),('CHANGED RAW CLASS',changed)]:
+                  for k in items[:40]: lines.append('  '+prefix+' '+k)
+              # Prioritize classes containing changed strings, then other small blocks.
+              def priority(k):
+                  a,b=c[k],d[k]
+                  return (not any(s.decode('utf-8','ignore') in a+b for s in list(removed)[:40]+list(added)[:40] if s),len(a)+len(b),k)
+              budget=220
+              for k in sorted(changed,key=priority)[:12]:
+                  if budget<=0: break
+                  if len(c[k])+len(d[k])>300000: continue
+                  diff=list(difflib.unified_diff(c[k].splitlines(),d[k].splitlines(),fromfile='first '+k,tofile='second '+k,n=2))
+                  lines.extend(diff[:min(budget,45)]); budget-=min(budget,45)
+              lines.append('Full DEX bytes not uploaded. Raw disassembly difference is not a semantic verdict.')
+
+          dexdump=Path(os.environ['ANDROID_HOME'])/'build-tools/30.0.3/dexdump'; assert dexdump.is_file(),dexdump
+          seen=set(); changes=0
+          try:
+              for p in sorted(first.glob('*.apk')):
+                  with zipfile.ZipFile(p) as a, zipfile.ZipFile(r/p.name) as b:
+                      names=sorted(k for k in set(a.namelist())|set(b.namelist()) if re.fullmatch(r'classes\d*\.dex',k))
+                      for name in names:
+                          if name not in a.namelist() or name not in b.namelist():
+                              lines.append(f'{p.name} {name}: missing in one APK'); changes+=1; continue
+                          x,y=a.read(name),b.read(name)
+                          if x==y: continue
+                          changes+=1; key=(digest(x),digest(y)); lines.append(f'{p.name} {name}: differs')
+                          if key in seen: lines.append('  Same DEX hash pair already analysed'); continue
+                          seen.add(key); compare(x,y,p.name+' '+name)
+              lines.append(f'Changed DEX entries: {changes}; unique changed pairs: {len(seen)}')
+          finally:
+              report.write_text('\n'.join(lines)+'\n')
+              print('DEX comparison complete; changed entry count: '+str(changes))
+          DEXPY
+          python3 - <<'TIMESTAMP_CHECK'
+          import json, os, re
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])/'round24-generated'
+          target='smarttubetv/build/generated/source/buildConfig/stfdroid/release/com/liskovsoft/smartyoutubetv2/tv/BuildConfig.java'
+          a=json.loads((root/'first.json').read_text()); b=json.loads((root/'second.json').read_text())
+          expected='1797593138751L'
+          for label,files in [('first',a),('second',b)]:
+              assert target in files, label+': generated BuildConfig missing'
+              values=re.findall(r'public static final long TIMESTAMP\s*=\s*(\d+L)\s*;',files[target])
+              assert values==[expected], label+': unexpected generated TIMESTAMP '+str(values)
+          assert a[target]==b[target], 'Application BuildConfig still differs'
+          msg='PASS: both generated application BuildConfig files match; TIMESTAMP = '+expected
+          with Path('review/TIMESTAMP-FIX.txt').open('a') as f: f.write(msg+'\n')
+          print(msg)
+          TIMESTAMP_CHECK
+      - name: Verify authentication patch hashes after strict build
+        id: patches
+        run: |
+          python3 - <<'PY'
+          import hashlib,csv
+          from pathlib import Path
+          r=Path('review'); rows=list(csv.DictReader((r/'AUTH-PATCHED-SOURCE.tsv').open(),delimiter='\t'))
+          assert len(rows)==10
+          for row in rows:
+              assert hashlib.sha256(Path(row['path']).read_bytes()).hexdigest()==row['after_sha256'], row['path']
+          (r/'AUTH-POSTBUILD.txt').write_text('PASS: all 10 reviewed authentication source hashes unchanged after both builds.\n')
+          PY
+      - name: Resolve rebuilt runtime
+        id: resolve2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/resolve.sh"
+      - name: Verify rebuilt versions
+        id: versions2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/versions.sh"
+      - name: Audit rebuilt APKs
+        id: audit
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/audit.sh"
+        env:
+          HARDEN_MANIFEST: 'true'
+      - name: Enforce rebuilt security policy
+        id: policy
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/policy.sh"
+        env:
+          AUDIT_POLICY_OK: ${{ steps.audit.outputs.policy_ok }}
+      - name: Review permissions
+        id: permissionreview
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/permissionreview.sh"
+      - name: Check runtime advisories
+        id: osv
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/osv.sh"
+      - name: Inventory strict runtime artifacts
+        id: artifacts2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/artifacts.sh"
+      - name: Verify native engines
+        id: enginecheck
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/enginecheck.sh"
+      - name: Hash rebuilt artifacts
+        id: deep2
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/deep.sh"
+      - name: Verify second fresh Gradle input inventory
+        id: strictinputs
+        run: |
+          python3 - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          r=Path('review'); base=Path(os.environ['RUNNER_TEMP'])/'round24-evidence/21'
+          def rows(p): return {tuple(x.split('  ')) for x in p.read_text().splitlines()[1:] if x.strip()}
+          assert rows(r/'ARTIFACT-HASHES.txt')==rows(base/'ARTIFACT-HASHES.txt')
+          expected=rows(r/'FULL-INPUT-HASHES.txt'); observed=set()
+          cache=Path(os.environ['GRADLE_USER_HOME'])/'caches/modules-2/files-2.1'
+          for p in cache.rglob('*'):
+              if p.is_file():
+                  g,a,v,h,n=p.relative_to(cache).parts
+                  with p.open('rb') as f: observed.add((hashlib.file_digest(f,'sha256').hexdigest(),g+':'+a+':'+v,n))
+          assert observed and observed<=expected,'Fresh strict cache includes unverified inputs'
+          assert rows(r/'ARTIFACT-HASHES.txt')<=observed
+          (r/'STRICT-INPUTS.txt').write_text(f'PASS: strict second build; all {len(observed)} observed cache files match verified inputs; runtime artifact hashes unchanged.\n')
+          print((r/'STRICT-INPUTS.txt').read_text())
+          PY
+      - name: Trace native transformations
+        id: nativechain
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/nativechain.sh"
+      - name: JVM HTTP test
+        id: smoke
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/smoke.sh"
+      - name: JVM DNS test
+        id: dnssmoke
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/dnssmoke.sh"
+      - name: Exercise compiled auth helper with real Retrofit and OkHttp
+        id: authruntime
+        timeout-minutes: 8
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, hashlib, zipfile, subprocess, tempfile, csv, re
+          r=Path('review')
+          root=Path.cwd()
+          def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+          rows=list(csv.DictReader((r/'AUTH-PATCHED-SOURCE.tsv').open(),delimiter='\t'))
+          assert len(rows)==10 and all(sha(Path(x['path']))==x['after_sha256'] for x in rows), 'Authentication source changed after rebuild'
+          # Use the actual compile output, rather than reimplementing the method.
+          rel=Path('com/liskovsoft/googlecommon/common/helpers/RetrofitHelper.class')
+          module=Path('MediaServiceCore/youtubeapi/build')
+          candidates=sorted(p for p in module.rglob(rel.name) if p.as_posix().endswith(rel.as_posix()) and 'javac' in p.parts)
+          assert candidates, 'No compiled RetrofitHelper.class under youtubeapi javac outputs'
+          assert len({sha(p) for p in candidates})==1, 'Conflicting compiled RetrofitHelper classes'
+          compiled=candidates[0]; classroot=compiled.parents[len(rel.parts)-1]
+          cache=Path(os.environ['GRADLE_USER_HOME'])/'caches/modules-2/files-2.1'
+          # All external files are the already hash-checked runtime artifacts; no new resolving.
+          paths=[classroot]
+          with tempfile.TemporaryDirectory(prefix='aegis-auth-real-') as tmpdir:
+              tmp=Path(tmpdir); files=0
+              for line in (r/'ARTIFACT-HASHES.txt').read_text().splitlines()[1:]:
+                  if not line.strip(): continue
+                  digest,coord,name=line.split('  ')
+                  g,a,v=coord.split(':')
+                  matches=[p for p in (cache/g/a/v).glob('*/'+name) if p.is_file() and sha(p)==digest]
+                  assert matches, 'Verified runtime artifact missing: '+coord
+                  p=matches[0]
+                  if p.suffix=='.jar': paths.append(p); files+=1
+                  elif p.suffix=='.aar':
+                      with zipfile.ZipFile(p) as z:
+                          for n in sorted(z.namelist()):
+                              if n=='classes.jar' or re.fullmatch(r'libs/[^/]+\.jar',n):
+                                  target=tmp/(str(files)+'.jar'); target.write_bytes(z.read(n)); paths.append(target); files+=1
+              assert files>0
+              # Add compiled local modules for class linkage; only release outputs.
+              for p in root.glob('**/build/intermediates/javac/*/classes'):
+                  if p.is_dir() and 'release' in p.parent.name.lower(): paths.append(p)
+              for p in root.glob('**/build/tmp/kotlin-classes/*'):
+                  if p.is_dir() and 'release' in p.name.lower(): paths.append(p)
+              sdk=Path(os.environ['ANDROID_HOME'])/'platforms/android-34/android.jar'
+              if sdk.is_file(): paths.append(sdk)
+              cp=os.pathsep.join(str(p.resolve()) for p in dict.fromkeys(paths))
+              java=tmp/'AuthRuntimeProbe.java'
+              java.write_text(r'''
+          import java.io.IOException;
+          import java.net.ConnectException;
+          import okhttp3.OkHttpClient;
+          import okhttp3.MediaType;
+          import okhttp3.Protocol;
+          import okhttp3.ResponseBody;
+          import retrofit2.Call;
+          import retrofit2.Retrofit;
+          import retrofit2.http.GET;
+          import com.liskovsoft.googlecommon.common.helpers.RetrofitHelper;
+
+          public class AuthRuntimeProbe {
+              private static final String SENTINEL = "SYNTHETIC_AUTH_PRIVATE_VALUE";
+              public interface API { @GET("auth-test") Call<ResponseBody> probe(); }
+              static void check(boolean ok){ if (!ok) throw new AssertionError("Synthetic auth assertion failed"); }
+              static Call<ResponseBody> response(int code, int failure) {
+                  OkHttpClient client = new OkHttpClient.Builder()
+                      .addInterceptor(chain -> {
+                          check(chain.request().url().host().equals("auth-test.invalid"));
+                          if (failure == 1) throw new ConnectException(SENTINEL);
+                          if (failure == 2) throw new IOException(SENTINEL);
+                          if (failure == 3) throw new IllegalArgumentException(SENTINEL);
+                          return new okhttp3.Response.Builder()
+                              .request(chain.request()).protocol(Protocol.HTTP_1_1)
+                              .code(code).message("Synthetic")
+                              .body(ResponseBody.create(MediaType.parse("text/plain"), SENTINEL)).build();
+                      }).build();
+                  return new Retrofit.Builder().baseUrl("https://auth-test.invalid/")
+                      .client(client).build().create(API.class).probe();
+              }
+              static void rejected(Call<ResponseBody> c, String expected) {
+                  try { RetrofitHelper.getForAuthentication(c,true); throw new AssertionError("Expected sanitized failure"); }
+                  catch (IllegalStateException e) {
+                      check(expected.equals(e.getMessage()));
+                      check(e.getCause()==null && !e.toString().contains(SENTINEL));
+                  }
+              }
+              public static void main(String[] args) throws Exception {
+                  // The test client interceptor returns a response or throws without calling proceed().
+                  // No DNS, socket, live account, or real token is used.
+                  try(ResponseBody b=RetrofitHelper.getForAuthentication(response(200,0),true)) {
+                      check(b!=null && SENTINEL.equals(b.string()));
+                  }
+                  for(int code:new int[]{400,401,403,428}) {
+                      rejected(response(code,0),"Authentication request rejected (HTTP "+code+").");
+                      check(RetrofitHelper.getForAuthentication(response(code,0),false)==null);
+                  }
+                  check(RetrofitHelper.getForAuthentication(response(500,0),true)==null);
+                  check(RetrofitHelper.getForAuthentication(response(200,1),true)==null);
+                  rejected(response(200,2),"Authentication request failed.");
+                  rejected(response(200,3),"Authentication request failed.");
+                  System.out.println("PASS_REAL_RETROFIT_AUTH_PROBE");
+              }
+          }
+          ''',encoding='utf-8')
+              result=subprocess.run(['java','--class-path',cp,str(java)],capture_output=True,text=True,timeout=120)
+              if result.returncode!=0 or 'PASS_REAL_RETROFIT_AUTH_PROBE' not in result.stdout:
+                  # Only exception categories, no source lines, arbitrary server strings or raw dumps.
+                  kinds=re.findall(r'\b(?:java\.[\w.]+(?:Exception|Error)|[\w.]+(?:Exception|Error))\b',result.stderr)
+                  (r/'AUTH-RUNTIME.txt').write_text('FAIL: compiled helper / real Retrofit synthetic probe\nException categories: '+', '.join(sorted(set(kinds))[:20])+'\n')
+                  raise SystemExit('Compiled authentication helper probe failed; see AUTH-RUNTIME.txt')
+              (r/'AUTH-RUNTIME.txt').write_text('PASS: compiled RetrofitHelper with real resolved Retrofit and OkHttp jars; synthetic interceptor success, 400/401/403/428, 500 and exception cases.\nCompiled helper class SHA256: '+sha(compiled)+'\nNo DNS or network requested by test interceptor; no Android or account test.\n')
+              print((r/'AUTH-RUNTIME.txt').read_text())
+          PY
+      - name: Check patched class and method references in all APKs
+        id: authapk
+        timeout-minutes: 8
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct, zipfile, csv, hashlib, re
+          r=Path('review')
+          rows=list(csv.DictReader((r/'AUTH-PATCHED-SOURCE.tsv').open(),delimiter='\t'))
+          assert len(rows)==10
+          assert all(hashlib.sha256(Path(x['path']).read_bytes()).hexdigest()==x['after_sha256'] for x in rows)
+          descriptors={'L'+x['path'].split('/src/main/java/',1)[1].rsplit('.',1)[0]+';' for x in rows}
+          assert len(descriptors)==10
+          def dex_tables(data):
+              assert data.startswith(b'dex\n') and len(data)>=112
+              def u32(o): return struct.unpack_from('<I',data,o)[0]
+              ns,so=u32(56),u32(60); nt,to=u32(64),u32(68); nm,mo=u32(88),u32(92); nc,co=u32(96),u32(100)
+              def string(i):
+                  pos=u32(so+4*i)
+                  for _ in range(5):
+                      b=data[pos]; pos+=1
+                      if b<128: break
+                  else: raise ValueError('DEX string')
+                  return data[pos:data.index(b'\0',pos)].decode('utf-8','replace')
+              strings=[string(i) for i in range(ns)]
+              types=[strings[u32(to+4*i)] for i in range(nt)]
+              classes={types[u32(co+32*i)] for i in range(nc)}
+              methods=set()
+              for i in range(nm):
+                  c,proto,n=struct.unpack_from('<HHI',data,mo+i*8)
+                  methods.add((types[c],strings[n]))
+              return classes,methods,set(strings)
+          apks=sorted(r.glob('*.apk')); assert len(apks)==4
+          helper='Lcom/liskovsoft/googlecommon/common/helpers/RetrofitHelper;'
+          fmt='Authentication request rejected (HTTP '
+          out=['Static DEX table checks; not proof of method execution, semantic equivalence, or real authentication.']
+          seen={}
+          for p in apks:
+              classes=set(); methods=set(); strings=set()
+              with zipfile.ZipFile(p) as z:
+                  for n in z.namelist():
+                      if not re.fullmatch(r'classes\d*\.dex',n): continue
+                      data=z.read(n); h=hashlib.sha256(data).hexdigest()
+                      if h not in seen: seen[h]=dex_tables(data)
+                      c,m,s=seen[h]; classes.update(c);methods.update(m);strings.update(s)
+              assert descriptors<=classes, p.name+': missing auth class descriptors '+str(sorted(descriptors-classes))
+              assert (helper,'getForAuthentication') in methods, p.name+': missing auth method reference'
+              assert 'Authentication request failed.' in strings and 'Sign-in failed. Please try again.' in strings, p.name+': missing generic auth error literals'
+              out.append('PASS: '+p.name+' | 10 patched class descriptors, new auth method reference, generic error literals present')
+          out.append('PASS: all 10 patched source hashes remained identical to reviewed Round 29 after strict rebuild.')
+          (r/'AUTH-APK-CHECK.txt').write_text('\n'.join(out)+'\n')
+          print('\n'.join(out))
+          PY
+      - name: Android tests and connected startup
+        id: androidsmoke
+        run: |
+          bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/round24-scripts/androidsmoke.sh"
+        timeout-minutes: 45
+      - name: Verify branded APK resources
+        id: brandcheck
+        run: |
+          python3 - <<'BRANDCHECKPY'
+          import os, re, subprocess
+          from pathlib import Path
+          r=Path('review'); aapt=Path(os.environ['ANDROID_HOME'])/'build-tools/30.0.3/aapt'
+          lines=[]; apks=sorted(r.glob('*.apk')); assert len(apks)==4
+          for p in apks:
+              badging=subprocess.check_output([str(aapt),'dump','badging',str(p)],text=True)
+              (r/(p.name+'.badging.txt')).write_text(badging)
+              assert re.search(r"^package: name='app\.smarttube\.fdroid'",badging,re.M),p.name
+              assert "application-label:'SmartTube Aegis'" in badging,p.name+': application name not applied'
+              resources=subprocess.check_output([str(aapt),'dump','resources',str(p)],text=True,errors='replace')
+              manifest=subprocess.check_output([str(aapt),'dump','xmltree',str(p),'AndroidManifest.xml'],text=True)
+              for kind,name,attr in [('string','aegis_brand_name','label'),('drawable','aegis_launcher_icon','icon'),('drawable','aegis_tv_banner','banner')]:
+                  match=re.search(r'\bresource (0x[0-9a-fA-F]+) [^\s:]+:'+kind+'/'+name+r'(?:[:\s]|$)',resources)
+                  assert match,p.name+': missing resource '+name
+                  assert re.search(r'android:'+attr+r'\([^)]*\)=@'+match[1]+r'\b',manifest,re.I),p.name+': resource not referenced '+name
+              lines.append('PASS: '+p.name+' | package unchanged; SmartTube Aegis label, launcher icon and banner linked')
+          (r/'AEGIS-APK-CHECK.txt').write_text('\n'.join(lines)+'\n')
+          print('\n'.join(lines))
+          BRANDCHECKPY
+      - name: Publish result
+        if: always()
+        env:
+          TOOLCHAIN: ${{ steps.toolchain.outcome }}
+          REPLAY: ${{ steps.replay.outcome }}
+          PREPARE: ${{ steps.prepare.outcome }}
+          EVIDENCE: ${{ steps.evidence.outcome }}
+          SOURCECHECK: ${{ steps.sourcecheck.outcome }}
+          BRANDING: ${{ steps.branding.outcome }}
+          BRANDCHECK: ${{ steps.brandcheck.outcome }}
+          BUILDINVENTORY: ${{ steps.buildinventory.outcome }}
+          BUILDOSV: ${{ steps.buildosv.outcome }}
+          RESOLVE: ${{ steps.resolve.outcome }}
+          VERSIONS: ${{ steps.versions.outcome }}
+          COMPILE: ${{ steps.compile.outcome }}
+          INSPECT: ${{ steps.inspect.outcome }}
+          ARTIFACTS: ${{ steps.artifacts.outcome }}
+          DEEP: ${{ steps.deep.outcome }}
+          INPUTS: ${{ steps.inputs.outcome }}
+          ORIGINS: ${{ steps.origins.outcome }}
+          REBUILD: ${{ steps.rebuild.outcome }}
+          INSPECT2: ${{ steps.inspect2.outcome }}
+          REPRODUCE: ${{ steps.reproduce.outcome }}
+          PATCHES: ${{ steps.patches.outcome }}
+          RESOLVE2: ${{ steps.resolve2.outcome }}
+          VERSIONS2: ${{ steps.versions2.outcome }}
+          AUDIT: ${{ steps.audit.outcome }}
+          POLICY: ${{ steps.policy.outcome }}
+          PERMISSIONREVIEW: ${{ steps.permissionreview.outcome }}
+          OSV: ${{ steps.osv.outcome }}
+          ARTIFACTS2: ${{ steps.artifacts2.outcome }}
+          ENGINECHECK: ${{ steps.enginecheck.outcome }}
+          DEEP2: ${{ steps.deep2.outcome }}
+          STRICTINPUTS: ${{ steps.strictinputs.outcome }}
+          NATIVECHAIN: ${{ steps.nativechain.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          DNSSMOKE: ${{ steps.dnssmoke.outcome }}
+          ANDROIDSMOKE: ${{ steps.androidsmoke.outcome }}
+          AUTHSOURCE: ${{ steps.authsource.outcome }}
+          AUTHINVENTORY: ${{ steps.authinventory.outcome }}
+          AUTHEVIDENCE: ${{ steps.authevidence.outcome }}
+          AUTHPATCH: ${{ steps.authpatch.outcome }}
+          AUTHHASHES: ${{ steps.authhashes.outcome }}
+          AUTHRUNTIME: ${{ steps.authruntime.outcome }}
+          AUTHAPK: ${{ steps.authapk.outcome }}
+        run: |
+          mkdir -p review
+          {
+            echo 'SMARTTUBE AEGIS ROUND 30 AUTHENTICATION REBUILD RESULT'
+            for key in TOOLCHAIN REPLAY AUTHSOURCE AUTHINVENTORY AUTHEVIDENCE AUTHPATCH AUTHHASHES PREPARE EVIDENCE SOURCECHECK BRANDING BUILDINVENTORY BUILDOSV RESOLVE VERSIONS COMPILE INSPECT ARTIFACTS DEEP INPUTS ORIGINS REBUILD INSPECT2 REPRODUCE PATCHES RESOLVE2 VERSIONS2 AUDIT POLICY PERMISSIONREVIEW OSV ARTIFACTS2 ENGINECHECK DEEP2 STRICTINPUTS NATIVECHAIN SMOKE DNSSMOKE AUTHRUNTIME AUTHAPK ANDROIDSMOKE BRANDCHECK; do echo "$key: ${!key}"; done
+            for f in source-commit workflow-commit baseline-workflow BASELINES TOOLCHAIN REPLAY AUTH-HASH-CHECK AUTH-ROUND29 AUTH-POSTBUILD AUTH-RUNTIME AUTH-APK-CHECK ROUND24-SCRIPTS BUILD-COVERAGE BUILD-REMEDIATION BUILD-OSV INPUT-DIAGNOSTICS INPUT-BASELINE ORIGINS TIMESTAMP-FIX AEGIS-BRANDING AEGIS-APK-CHECK REPRODUCIBILITY REPRODUCIBILITY-REVIEW GENERATED-CODE-DIFFERENCES DEX-DIAGNOSTICS STRICT-INPUTS SHA256SUMS ENGINE-CHECK OSV-REPORT OSV-STATUS PERMISSION-APK-CHECK NATIVE-CHAIN-SUMMARY APP-INTEGRATION ANDROID-SMOKE NETWORK-OBSERVATION; do
+              if [ -f "review/$f.txt" ]; then printf '\n%s.txt\n' "$f"; if [ "$f" = DEX-DIAGNOSTICS ]; then grep -E "^Changed DEX entries:|^DEX difference triage" "review/$f.txt" || true; else cat "review/$f.txt"; fi; fi
+            done
+            if [ -f review/ORIGIN-COMPARISON.tsv ]; then
+              printf '\nOfficial Gradle plugin marker verification\n'
+              awk -F '\t' '$2 == "com.google.protobuf:com.google.protobuf.gradle.plugin:0.9.5" && $3 == "com.google.protobuf.gradle.plugin-0.9.5.pom" { print }' review/ORIGIN-COMPARISON.tsv
+              printf '\nRepository differences (up to 30 rows)\n'
+              awk -F '\t' '$1 == "MISMATCH" || $1 == "UNVERIFIED" { if (++n <= 30) print }' review/ORIGIN-COMPARISON.tsv
+            fi
+            for log in input-verification resolve build strict-clean strict-build artifact-inventory android-smoke; do
+            if [ -f "review/$log.log" ]; then
+              printf '\n%s.log\n' "$log"
+              if [ "$log" = build ] || [ "$log" = strict-build ]; then
+                printf 'Compiler/manifest failure excerpts (if any):\n'
+                grep -in -m 12 -A 5 -E 'FAILED| Error:|error:|What went wrong|Execution failed for task|Manifest merger failed|AAPT.*error' "review/$log.log" || true
+              fi
+              tail -n 25 "review/$log.log"
+            fi
+          done
+            echo 'Unsigned experimental authentication rebuild; no APK distributed or signing secrets requested. No live credentials used. Complete logout, bridge origin isolation, token lifecycle and real sign-in remain unverified.'
+            echo 'END ROUND 30 AUTHENTICATION REBUILD REPORT'
+          } | tee review/RESULT.txt
+          cat review/RESULT.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload review evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Round30-Aegis-Authentication-Rebuild
+          path: |
+            source/review/*.txt
+            source/review/*.tsv
+            source/review/*.log
+            !source/review/DEX-DIAGNOSTICS.txt
+            !source/review/*.patch
+          if-no-files-found: error
+          retention-days: 30
+      - name: Require complete Round 30 verification
+        if: always()
+        run: |
+          test -s review/RESULT.txt
+          for key in TOOLCHAIN REPLAY AUTHSOURCE AUTHINVENTORY AUTHEVIDENCE AUTHPATCH AUTHHASHES PREPARE EVIDENCE SOURCECHECK BRANDING BUILDINVENTORY BUILDOSV RESOLVE VERSIONS COMPILE INSPECT ARTIFACTS DEEP INPUTS ORIGINS REBUILD INSPECT2 REPRODUCE PATCHES RESOLVE2 VERSIONS2 AUDIT POLICY PERMISSIONREVIEW OSV ARTIFACTS2 ENGINECHECK DEEP2 STRICTINPUTS NATIVECHAIN SMOKE DNSSMOKE AUTHRUNTIME AUTHAPK ANDROIDSMOKE BRANDCHECK; do grep -Fxq "$key: success" review/RESULT.txt; done
+          grep -Fxq 'END ROUND 30 AUTHENTICATION REBUILD REPORT' review/RESULT.txt
+          grep -Fxq 'Entry-content-identical variants: 4/4' review/REPRODUCIBILITY.txt
+          grep -Fxq 'PASS: both generated application BuildConfig files match; TIMESTAMP = 1797593138751L' review/TIMESTAMP-FIX.txt
+          grep -Fxq 'COMPLETE' review/OSV-STATUS.txt
+          grep -Fxq 'Coordinates with advisory matches: 0' review/OSV-REPORT.txt
+          grep -Fxq 'Byte-identical variants: 4/4' review/REPRODUCIBILITY.txt
+          grep -Fxq 'MATCH: 774' review/ORIGINS.txt
+          grep -Fxq 'MISMATCH: 0' review/ORIGINS.txt
+          grep -Fxq 'UNVERIFIED: 0' review/ORIGINS.txt
+          test "$(grep -c '^PASS: ' review/AEGIS-APK-CHECK.txt)" -eq 4
+          grep -Fq 'PASS: compiled RetrofitHelper with real resolved Retrofit and OkHttp jars' review/AUTH-RUNTIME.txt
+          test "$(grep -c '^PASS: SmartTube_fdroid_' review/AUTH-APK-CHECK.txt)" -eq 4
+          printf '%s  %s\n' 97d69e4baf7a5892a05ead595cc519779a1f1451628bca3e49cf1c0a21a5a1d2 review/AUTH-PATCHED-SOURCE.tsv | sha256sum -c -
+          echo 'PASS: Round 30 unsigned authentication rebuild evidence complete'
