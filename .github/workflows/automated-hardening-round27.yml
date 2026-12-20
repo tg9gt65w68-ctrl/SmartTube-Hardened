@@ -1,0 +1,146 @@
+name: SmartTube Aegis - Round 27 authentication source review
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  auth-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    env:
+      CANDIDATE: v044-http412
+    steps:
+    - name: Checkout exact app source
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        ref: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+        submodules: recursive
+        persist-credentials: false
+        path: source
+    - name: Checkout exact successful Round 21 workflow
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        ref: d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+        persist-credentials: false
+        path: baseline
+    - name: Verify pinned source and prepare audit directory
+      run: |
+        test "$(git rev-parse HEAD)" = 2cd908706992e3c276a46578c06e7eeeacfaa47a
+        test "$(git -C ../baseline rev-parse HEAD)" = d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+        mkdir -p review
+    - name: Replay hash checked Round 21 security patches
+      run: |
+        python3 - <<'PY'
+        import hashlib, re, subprocess, os
+        from pathlib import Path
+        s=Path('../baseline/.github/workflows/automated-hardening-round21.yml').read_text()
+        blocks={}
+        for b in re.split(r'(?m)^      - name: ',s)[1:]:
+            name,_,rest=b.partition('\n')
+            m=re.search(r'(?m)^        run: \|\n((?:^          .*\n|^\n)*)',rest)
+            if m: blocks[name]='\n'.join(x[10:] if x.startswith('          ') else x for x in m[1].splitlines()).rstrip()+'\n'
+        expected={
+            'Apply initial hardening': '5aa8c0cf3fdb1872b88c194b3ecc8d0c3c6838c7fc0d22575bbbc46edb2a3d05',
+            'Select candidate dependencies': 'e2334a6250dee1e02cf9c203f5134c69705cdad8eb99fdf596e0d84e2be5d8ff',
+            'Apply compiler override and OkHttp source migration': '33b9e599d678ef860ae8d760a9d8974b9c58957ee76e32d4c796ac9294fcf7b8',
+            'Apply reviewed TLS and logging corrections': 'e0739215fc1bf76e992a1d6a1f600516fc94fd6658047c573e9e1489bc34b82b',
+            'Protect credential storage and suspend unsafe backups': 'e9c9030a8b6450d48e59c7193b892dfec7e31d02a2a6a2d9f9d0eacb7c216607',
+            'Record source revisions before DNS changes': 'f97aa8ee4b78600b27c1d96865eb2d9a1362bef180ee351011538e7683c7a3c6',
+            'Replace legacy DNSJava resolvers with HTTPS DNS': '5eead3119a5aff94de0e2e7732dc4348de0dfbe626f0d7970af1bf30d902747c',
+            'Remove embedded Cronet networking engine': 'ba7185e3de014eb3130aac251c75e9e445aacb8c56c003ce5763daac8220898a',
+            'Restrict isolated WebView local resource access': '917eef3ee4b9115f8482e263f0ce23ff27471da56968d3907436fa56fbedfdd7',
+            'Restrict selected exported components': '334251280d825207a4067214ff0f07e4fd6a843f8b927ec621f41a6567f73a7b',
+            'Restrict separate browser WebView local access': '63d8cc743d67a94f9227a61c1ea2f147769c9e5903f490482f67c1725cc9d3a8',
+            'Make internal components explicit and remove invalid permission declaration': '1b0f2382a434191fa6b61e34b5389b87e875a87c5e44a2ebb2cbcc579410aaf6',
+            'Remove unnecessary Bluetooth and owner-info access': 'c8ebcd046820ea90cfb4a3d0135c874907ca2c3c3ec0dc6f27cbf5592866630a',
+            'Restrict isolated WebView navigation callbacks and bridge lifetime': 'e924ed7b256ea4712bcfa3dad120ac10163f48771d3e804ecb278b7025d0c2c8',
+            'Resolve exact runtime versions': '8381e603158eba59a4b77644c14e7b3e63fa541ca43631e34b34a9a2e09271b8',
+        }
+        for name,digest in expected.items():
+            assert name in blocks, 'Missing baseline step: '+name
+            assert hashlib.sha256(blocks[name].encode()).hexdigest()==digest, 'Unexpected baseline step hash: '+name
+        for name in expected:
+            if name=='Resolve exact runtime versions': continue
+            print('Replaying '+name,flush=True)
+            subprocess.run(['bash','--noprofile','--norc','-eo','pipefail','-c',blocks[name]],check=True)
+        retry=re.search(r"(?ms)^cat > \"\$RUNNER_TEMP/gradle-rate-limit-retry.sh\" <<'RETRY'\n(.*?)^RETRY$",blocks['Resolve exact runtime versions'])
+        assert retry, 'Missing validated retry script'
+        (Path(os.environ['RUNNER_TEMP'])/'round23-retry.sh').write_text(retry[1])
+        Path('review/REPLAY.txt').write_text('PASS: '+str(len(expected)-1)+' exact Round 21 steps replayed; retry script hash checked\n')
+        PY
+    - name: Inventory authentication and credential source locations
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        import subprocess, re, collections, hashlib, urllib.parse
+        root=Path.cwd()
+        out=root/'auth-review'; out.mkdir()
+        repos={'.':'2cd908706992e3c276a46578c06e7eeeacfaa47a','MediaServiceCore':'ea0e04ad45427eff455eb1f2eb1323c697be4e6a','SharedModules':'3ba376dd50714984705314680d9a28a24c06a96d','MediaServiceCore/SharedModules':'3ba376dd50714984705314680d9a28a24c06a96d'}
+        for repo, expected in repos.items():
+            actual=subprocess.check_output(['git','-C',repo,'rev-parse','HEAD'],text=True).strip()
+            assert actual==expected,(repo,actual)
+        patterns={
+         'oauth_exchange':r'(?i)device[_ ]?code|user[_ ]?code|grant[_ ]?type|oauth2?\.googleapis\.com|accounts\.google\.com|verification[_ ]?(?:url|uri)',
+         'token_lifecycle':r'(?i)refresh[_ ]?token|access[_ ]?token|expires[_ ]?in|\brevok\w*|\bsignOut\b|\blogout\b|\bremoveAccount\b',
+         'credential_store':r'(?i)HardenedCredentialStore|MediaServiceAccountData|OAuth2AccountData|MediaServiceData|KeptTokens|AndroidKeyStore|global_prefs',
+         'auth_header':r'(?i)\bAuthorization\b|\bBearer\b|\bCookieManager\b|\bSet-Cookie\b|\bCookieJar\b',
+         'webview_bridge':r'addJavascriptInterface|removeJavascriptInterface|@JavascriptInterface|addWebMessageListener|loadDataWithBaseURL|shouldOverrideUrlLoading|shouldInterceptRequest|onReceivedSslError|setAllowFileAccess|setAllowContentAccess|setMixedContentMode',
+         'tls_override':r'HostnameVerifier|X509TrustManager|checkServerTrusted|onReceivedSslError|SslErrorHandler|sslSocketFactory\(',
+         'sensitive_log':r'(?i)\b(?:Log|Logger|Timber|System\.out)\s*\.\s*\w+\s*\(.*(?:token|cookie|authorization|password|credential|deviceCode|accountData)',
+         'backup_export':r'(?i)allowBackup|fullBackupContent|dataExtractionRules|BackupReceiverActivity|backup.*(?:prefs|account|credential)|export.*(?:prefs|account|credential)',
+        }
+        rx={k:re.compile(v) for k,v in patterns.items()}
+        # Candidate names and actual match locations, rather than assuming a specific implementation.
+        priority=re.compile(r'(?i)(oauth|sign.?in|sign.?out|account(?:manager|data|service|prefs)|credential|kepttokens|globalpreferences|mediaservicedata|sharedpreferencesbase|potokenwebview|webbrowserfragment|okhttpcommons|backupandrestore)')
+        counts=collections.Counter(); files_by_cat=collections.defaultdict(set); hosts=collections.Counter(); hits=[]; selected=[]; skipped=[]; scanned=0
+        paths=set(subprocess.check_output(['git','ls-files','--recurse-submodules','-z']).decode().split('\0'))
+        # The helper was newly created by the reviewed replay; it need not be tracked yet.
+        for base in ('SharedModules','MediaServiceCore/SharedModules'):
+            paths.update(str(p) for p in Path(base).rglob('HardenedCredentialStore.java') if p.is_file())
+        for name in sorted(paths):
+            p=Path(name)
+            if not name or not p.is_file() or p.is_symlink() or p.suffix.lower() not in {'.java','.kt','.xml','.js','.html'}: continue
+            if any(part.lower() in {'test','tests','androidtest','testutils','testutils_robolectric','demos','demo','samples'} for part in p.parts): continue
+            if '/src/main/' not in '/'+name and p.name!='AndroidManifest.xml': continue
+            if p.stat().st_size>2_000_000: skipped.append(name); continue
+            try: src=p.read_text(encoding='utf-8')
+            except UnicodeError: skipped.append(name); continue
+            scanned+=1
+            local=collections.Counter()
+            for n,line in enumerate(src.splitlines(),1):
+                found=[k for k,v in rx.items() if v.search(line)]
+                for k in found:
+                    counts[k]+=1; local[k]+=1; files_by_cat[k].add(name); hits.append(f'{k}\t{name}\t{n}')
+                if found or priority.search(p.stem):
+                    for url in re.findall(r'https?://[^\s<>"\']+',line):
+                        try: host=urllib.parse.urlsplit(url).hostname
+                        except ValueError: continue
+                        if host and re.fullmatch(r'[a-zA-Z0-9.-]+',host): hosts[host.lower()]+=1
+            if local and (priority.search(p.stem) or local['oauth_exchange'] or local['credential_store'] or local['sensitive_log'] or local['webview_bridge']):
+                selected.append((name,local,hashlib.sha256(p.read_bytes()).hexdigest()))
+        # No raw source values, cookies, OAuth client constants, or device data in reports.
+        (out/'AUTH-LOCATIONS.tsv').write_text('category\tfile\tline\n'+'\n'.join(hits)+'\n')
+        (out/'AUTH-HOSTS.tsv').write_text('literal_host\toccurrences\n'+'\n'.join(f'{h}\t{n}' for h,n in hosts.most_common())+'\n')
+        (out/'AUTH-FILES.tsv').write_text('path\tsha256\tmatched_categories\n'+'\n'.join(f'{p}\t{h}\t'+','.join(f'{k}:{v}' for k,v in sorted(c.items())) for p,c,h in selected)+'\n')
+        (out/'SKIPPED.txt').write_text('\n'.join(skipped)+'\n')
+        report=['SMARTTUBE AEGIS ROUND 27 AUTHENTICATION SOURCE INVENTORY', 'PASS: pinned source and submodule revisions verified; Round 21 patch replay completed.', 'Scope: reconstructed RC2 security-relevant source; branding/build-only steps omitted. No APK equivalence assertion.',f'Production source files scanned: {scanned}',f'Skipped oversized or undecodable files: {len(skipped)}',f'Prioritised files: {len(selected)}','', 'HEURISTIC MATCHES (not vulnerability counts)']
+        report += [f'{k}: {counts[k]} locations in {len(files_by_cat[k])} files' for k in rx]
+        report += ['','PRIORITY IMPLEMENTATIONS']
+        report += [f'{p} | '+','.join(f'{k}:{v}' for k,v in sorted(c.items())) for p,c,h in selected if priority.search(Path(p).stem)]
+        report += ['','OAUTH/WEBVIEW/TOKEN-RELATED LITERAL HOSTS (not observed traffic)']+[f'{h}: {n}' for h,n in hosts.most_common(35)]
+        report += ['','NEXT: inspect exact source implementations at indexed locations; trace token issuance, persistence, refresh and clearing; validate with synthetic tests.', 'No live login, app build, signing key, token values or device data collected.', 'Static matches neither establish vulnerabilities nor prove authentication safety.', 'END ROUND 27 REPORT']
+        (out/'RESULT.txt').write_text('\n'.join(report)+'\n')
+        print('\n'.join(report))
+        PY
+        cat auth-review/RESULT.txt >> "$GITHUB_STEP_SUMMARY"
+    - name: Upload source audit inventory
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: Round27-Authentication-Review
+        path: source/auth-review/
+        if-no-files-found: error
+        retention-days: 30
