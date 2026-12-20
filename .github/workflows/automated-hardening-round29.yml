@@ -1,0 +1,650 @@
+name: SmartTube Aegis - Round 29 targeted authentication hardening
+'on':
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  auth-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    env:
+      CANDIDATE: v044-http412
+    steps:
+    - name: Checkout exact app source
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        ref: 2cd908706992e3c276a46578c06e7eeeacfaa47a
+        submodules: recursive
+        persist-credentials: false
+        path: source
+    - name: Checkout exact successful Round 21 workflow
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      with:
+        ref: d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+        persist-credentials: false
+        path: baseline
+    - name: Verify pinned source and prepare audit directory
+      run: |
+        test "$(git rev-parse HEAD)" = 2cd908706992e3c276a46578c06e7eeeacfaa47a
+        test "$(git -C ../baseline rev-parse HEAD)" = d8fd644fc7940784e68819bcc2edf6a2cfd755e3
+        test "$(git -C MediaServiceCore rev-parse HEAD)" = ea0e04ad45427eff455eb1f2eb1323c697be4e6a
+        test "$(git -C SharedModules rev-parse HEAD)" = 3ba376dd50714984705314680d9a28a24c06a96d
+        test "$(git -C MediaServiceCore/SharedModules rev-parse HEAD)" = 3ba376dd50714984705314680d9a28a24c06a96d
+        mkdir -p review
+    - name: Replay hash checked Round 21 security patches
+      run: |
+        python3 - <<'PY'
+        import hashlib, re, subprocess, os
+        from pathlib import Path
+        s=Path('../baseline/.github/workflows/automated-hardening-round21.yml').read_text()
+        blocks={}
+        for b in re.split(r'(?m)^      - name: ',s)[1:]:
+            name,_,rest=b.partition('\n')
+            m=re.search(r'(?m)^        run: \|\n((?:^          .*\n|^\n)*)',rest)
+            if m: blocks[name]='\n'.join(x[10:] if x.startswith('          ') else x for x in m[1].splitlines()).rstrip()+'\n'
+        expected={
+            'Apply initial hardening': '5aa8c0cf3fdb1872b88c194b3ecc8d0c3c6838c7fc0d22575bbbc46edb2a3d05',
+            'Select candidate dependencies': 'e2334a6250dee1e02cf9c203f5134c69705cdad8eb99fdf596e0d84e2be5d8ff',
+            'Apply compiler override and OkHttp source migration': '33b9e599d678ef860ae8d760a9d8974b9c58957ee76e32d4c796ac9294fcf7b8',
+            'Apply reviewed TLS and logging corrections': 'e0739215fc1bf76e992a1d6a1f600516fc94fd6658047c573e9e1489bc34b82b',
+            'Protect credential storage and suspend unsafe backups': 'e9c9030a8b6450d48e59c7193b892dfec7e31d02a2a6a2d9f9d0eacb7c216607',
+            'Record source revisions before DNS changes': 'f97aa8ee4b78600b27c1d96865eb2d9a1362bef180ee351011538e7683c7a3c6',
+            'Replace legacy DNSJava resolvers with HTTPS DNS': '5eead3119a5aff94de0e2e7732dc4348de0dfbe626f0d7970af1bf30d902747c',
+            'Remove embedded Cronet networking engine': 'ba7185e3de014eb3130aac251c75e9e445aacb8c56c003ce5763daac8220898a',
+            'Restrict isolated WebView local resource access': '917eef3ee4b9115f8482e263f0ce23ff27471da56968d3907436fa56fbedfdd7',
+            'Restrict selected exported components': '334251280d825207a4067214ff0f07e4fd6a843f8b927ec621f41a6567f73a7b',
+            'Restrict separate browser WebView local access': '63d8cc743d67a94f9227a61c1ea2f147769c9e5903f490482f67c1725cc9d3a8',
+            'Make internal components explicit and remove invalid permission declaration': '1b0f2382a434191fa6b61e34b5389b87e875a87c5e44a2ebb2cbcc579410aaf6',
+            'Remove unnecessary Bluetooth and owner-info access': 'c8ebcd046820ea90cfb4a3d0135c874907ca2c3c3ec0dc6f27cbf5592866630a',
+            'Restrict isolated WebView navigation callbacks and bridge lifetime': 'e924ed7b256ea4712bcfa3dad120ac10163f48771d3e804ecb278b7025d0c2c8',
+            'Resolve exact runtime versions': '8381e603158eba59a4b77644c14e7b3e63fa541ca43631e34b34a9a2e09271b8',
+        }
+        for name,digest in expected.items():
+            assert name in blocks, 'Missing baseline step: '+name
+            assert hashlib.sha256(blocks[name].encode()).hexdigest()==digest, 'Unexpected baseline step hash: '+name
+        for name in expected:
+            if name=='Resolve exact runtime versions': continue
+            print('Replaying '+name,flush=True)
+            subprocess.run(['bash','--noprofile','--norc','-eo','pipefail','-c',blocks[name]],check=True)
+        retry=re.search(r"(?ms)^cat > \"\$RUNNER_TEMP/gradle-rate-limit-retry.sh\" <<'RETRY'\n(.*?)^RETRY$",blocks['Resolve exact runtime versions'])
+        assert retry, 'Missing validated retry script'
+        (Path(os.environ['RUNNER_TEMP'])/'round23-retry.sh').write_text(retry[1])
+        Path('review/REPLAY.txt').write_text('PASS: '+str(len(expected)-1)+' exact Round 21 steps replayed; retry script hash checked\n')
+        PY
+    - name: Inventory authentication and credential source locations
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        import subprocess, re, collections, hashlib, urllib.parse
+        root=Path.cwd()
+        out=root/'auth-review'; out.mkdir()
+        repos={'.':'2cd908706992e3c276a46578c06e7eeeacfaa47a','MediaServiceCore':'ea0e04ad45427eff455eb1f2eb1323c697be4e6a','SharedModules':'3ba376dd50714984705314680d9a28a24c06a96d','MediaServiceCore/SharedModules':'3ba376dd50714984705314680d9a28a24c06a96d'}
+        for repo, expected in repos.items():
+            actual=subprocess.check_output(['git','-C',repo,'rev-parse','HEAD'],text=True).strip()
+            assert actual==expected,(repo,actual)
+        patterns={
+         'oauth_exchange':r'(?i)device[_ ]?code|user[_ ]?code|grant[_ ]?type|oauth2?\.googleapis\.com|accounts\.google\.com|verification[_ ]?(?:url|uri)',
+         'token_lifecycle':r'(?i)refresh[_ ]?token|access[_ ]?token|expires[_ ]?in|\brevok\w*|\bsignOut\b|\blogout\b|\bremoveAccount\b',
+         'credential_store':r'(?i)HardenedCredentialStore|MediaServiceAccountData|OAuth2AccountData|MediaServiceData|KeptTokens|AndroidKeyStore|global_prefs',
+         'auth_header':r'(?i)\bAuthorization\b|\bBearer\b|\bCookieManager\b|\bSet-Cookie\b|\bCookieJar\b',
+         'webview_bridge':r'addJavascriptInterface|removeJavascriptInterface|@JavascriptInterface|addWebMessageListener|loadDataWithBaseURL|shouldOverrideUrlLoading|shouldInterceptRequest|onReceivedSslError|setAllowFileAccess|setAllowContentAccess|setMixedContentMode',
+         'tls_override':r'HostnameVerifier|X509TrustManager|checkServerTrusted|onReceivedSslError|SslErrorHandler|sslSocketFactory\(',
+         'sensitive_log':r'(?i)\b(?:Log|Logger|Timber|System\.out)\s*\.\s*\w+\s*\(.*(?:token|cookie|authorization|password|credential|deviceCode|accountData)',
+         'backup_export':r'(?i)allowBackup|fullBackupContent|dataExtractionRules|BackupReceiverActivity|backup.*(?:prefs|account|credential)|export.*(?:prefs|account|credential)',
+        }
+        rx={k:re.compile(v) for k,v in patterns.items()}
+        # Candidate names and actual match locations, rather than assuming a specific implementation.
+        priority=re.compile(r'(?i)(oauth|sign.?in|sign.?out|account(?:manager|data|service|prefs)|credential|kepttokens|globalpreferences|mediaservicedata|sharedpreferencesbase|potokenwebview|webbrowserfragment|okhttpcommons|backupandrestore)')
+        counts=collections.Counter(); files_by_cat=collections.defaultdict(set); hosts=collections.Counter(); hits=[]; selected=[]; skipped=[]; scanned=0
+        paths=set(subprocess.check_output(['git','ls-files','--recurse-submodules','-z']).decode().split('\0'))
+        # The helper was newly created by the reviewed replay; it need not be tracked yet.
+        for base in ('SharedModules','MediaServiceCore/SharedModules'):
+            paths.update(str(p) for p in Path(base).rglob('HardenedCredentialStore.java') if p.is_file())
+        for name in sorted(paths):
+            p=Path(name)
+            if not name or not p.is_file() or p.is_symlink() or p.suffix.lower() not in {'.java','.kt','.xml','.js','.html'}: continue
+            if any(part.lower() in {'test','tests','androidtest','testutils','testutils_robolectric','demos','demo','samples'} for part in p.parts): continue
+            if '/src/main/' not in '/'+name and p.name!='AndroidManifest.xml': continue
+            if p.stat().st_size>2_000_000: skipped.append(name); continue
+            try: src=p.read_text(encoding='utf-8')
+            except UnicodeError: skipped.append(name); continue
+            scanned+=1
+            local=collections.Counter()
+            for n,line in enumerate(src.splitlines(),1):
+                found=[k for k,v in rx.items() if v.search(line)]
+                for k in found:
+                    counts[k]+=1; local[k]+=1; files_by_cat[k].add(name); hits.append(f'{k}\t{name}\t{n}')
+                if found or priority.search(p.stem):
+                    for url in re.findall(r'https?://[^\s<>"\']+',line):
+                        try: host=urllib.parse.urlsplit(url).hostname
+                        except ValueError: continue
+                        if host and re.fullmatch(r'[a-zA-Z0-9.-]+',host): hosts[host.lower()]+=1
+            if local and (priority.search(p.stem) or local['oauth_exchange'] or local['credential_store'] or local['sensitive_log'] or local['webview_bridge']):
+                selected.append((name,local,hashlib.sha256(p.read_bytes()).hexdigest()))
+        # No raw source values, cookies, OAuth client constants, or device data in reports.
+        (out/'AUTH-LOCATIONS.tsv').write_text('category\tfile\tline\n'+'\n'.join(hits)+'\n')
+        (out/'AUTH-HOSTS.tsv').write_text('literal_host\toccurrences\n'+'\n'.join(f'{h}\t{n}' for h,n in hosts.most_common())+'\n')
+        (out/'AUTH-FILES.tsv').write_text('path\tsha256\tmatched_categories\n'+'\n'.join(f'{p}\t{h}\t'+','.join(f'{k}:{v}' for k,v in sorted(c.items())) for p,c,h in selected)+'\n')
+        (out/'SKIPPED.txt').write_text('\n'.join(skipped)+'\n')
+        report=['SMARTTUBE AEGIS ROUND 27 AUTHENTICATION SOURCE INVENTORY', 'PASS: pinned source and submodule revisions verified; Round 21 patch replay completed.', 'Scope: reconstructed RC2 security-relevant source; branding/build-only steps omitted. No APK equivalence assertion.',f'Production source files scanned: {scanned}',f'Skipped oversized or undecodable files: {len(skipped)}',f'Prioritised files: {len(selected)}','', 'HEURISTIC MATCHES (not vulnerability counts)']
+        report += [f'{k}: {counts[k]} locations in {len(files_by_cat[k])} files' for k in rx]
+        report += ['','PRIORITY IMPLEMENTATIONS']
+        report += [f'{p} | '+','.join(f'{k}:{v}' for k,v in sorted(c.items())) for p,c,h in selected if priority.search(Path(p).stem)]
+        report += ['','OAUTH/WEBVIEW/TOKEN-RELATED LITERAL HOSTS (not observed traffic)']+[f'{h}: {n}' for h,n in hosts.most_common(35)]
+        report += ['','NEXT: inspect exact source implementations at indexed locations; trace token issuance, persistence, refresh and clearing; validate with synthetic tests.', 'No live login, app build, signing key, token values or device data collected.', 'Static matches neither establish vulnerabilities nor prove authentication safety.', 'END ROUND 27 REPORT']
+        (out/'RESULT.txt').write_text('\n'.join(report)+'\n')
+        print('\n'.join(report))
+        PY
+    - name: Verify Round 27 evidence and export redacted implementation source
+      run: |
+        python3 - <<'PY'
+        import csv, hashlib, json, re, shutil, subprocess, urllib.parse
+        from pathlib import Path, PurePosixPath
+        from collections import Counter
+        import xml.etree.ElementTree as ET
+
+        root=Path.cwd()
+        inv=root/'auth-review'
+        out=root/'round28-review'
+        out.mkdir()
+        def sha(data):
+            return hashlib.sha256(data).hexdigest()
+        expected={
+            'AUTH-FILES.tsv':'86779447277962332b582554049c2579e712df28a4733158d24b7f7fb7c49cbf',
+            'AUTH-LOCATIONS.tsv':'abfe2f97873c0bf9a947ad5be08cda1ad207e1c9552c8997a400695acf1cf34b',
+            'AUTH-HOSTS.tsv':'7d1ca87632ec536390f470ba7577b651ddc4843878cfcaf1933ceae66aa628cd',
+        }
+        for name,digest in expected.items():
+            if sha((inv/name).read_bytes())!=digest:
+                raise SystemExit('Round 27 inventory changed: '+name)
+            shutil.copyfile(inv/name,out/name)
+        def rows(name):
+            with (inv/name).open(encoding='utf-8',newline='') as f:
+                return list(csv.DictReader(f,delimiter='\t'))
+        file_rows=rows('AUTH-FILES.tsv')
+        loc_rows=rows('AUTH-LOCATIONS.tsv')
+        assert len(file_rows)==73 and len(loc_rows)==733
+        indexed={r['path']:r['sha256'] for r in file_rows}
+        assert len(indexed)==73
+        tracked=set(subprocess.check_output(['git','ls-files','--recurse-submodules','-z']).decode().split('\0'))
+        generated={
+            'SharedModules/sharedutils/src/main/java/com/liskovsoft/sharedutils/prefs/HardenedCredentialStore.java',
+            'MediaServiceCore/SharedModules/sharedutils/src/main/java/com/liskovsoft/sharedutils/prefs/HardenedCredentialStore.java',
+        }
+        def checked(name):
+            p=PurePosixPath(name)
+            assert not p.is_absolute() and '..' not in p.parts and name in tracked|generated, 'Unexpected path'
+            f=root/name
+            assert f.is_file() and not f.is_symlink() and f.resolve().is_relative_to(root), 'Missing or unsafe path: '+name
+            assert f.stat().st_size<=2_000_000, 'Source too large: '+name
+            return f
+        for name,digest in indexed.items():
+            if sha(checked(name).read_bytes())!=digest:
+                raise SystemExit('Round 27 source hash mismatch: '+name)
+
+        # Include every indexed source file, plus closely related production implementations.
+        support={
+            'RetrofitOkHttpHelper','NetworkHelpers','WebBrowserFragment',
+            'BackupAndRestoreManager','BackupAndRestoreHelper','BackupReceiverActivity',
+            'SharedPreferencesHelper','Log','Logger','RendererGoneClient',
+            'AccountData','OAuth2AccountData','MediaServiceAccountData',
+            'PoTokenProvider','GlobalPreferences','HardenedCredentialStore',
+            'AccountSettingsPresenter','ServiceHelper','JavaScriptUtil',
+            'PublicDnsResolver','DohProviders','HttpClient','HTTPClient'
+        }
+        paths=set(indexed)|{r['file'] for r in loc_rows}
+        for name in tracked:
+            p=PurePosixPath(name)
+            if p.suffix not in {'.java','.kt'} or '/src/main/' not in '/'+name: continue
+            if any(part.lower() in {'test','tests','androidtest','testutils','testutils_robolectric','demos','demo','samples'} for part in p.parts): continue
+            if p.stem in support or '/googleapi/oauth2/' in name or '/youtubeapi/auth/' in name:
+                paths.add(name)
+        assert 102<=len(paths)<=250, 'Unexpected source set size'
+        # Explicitly permitted non-secret protocol words. All other string literal
+        # bodies and comments are removed, including Kotlin interpolation contents.
+        safe={
+            'Authorization','authorization','Bearer','Bearer ','Cookie','Set-Cookie',
+            'Content-Type','application/json','application/x-www-form-urlencoded',
+            'access_token','refresh_token','expires_in','token_type','token',
+            'device_code','user_code','grant_type','client_id','client_secret',
+            'verification_url','verification_uri','scope','error','error_description',
+            'authorization_pending','slow_down','expired_token','access_denied',
+            'invalid_grant','invalid_token','urn:ietf:params:oauth:grant-type:device_code',
+            'AES','AES/GCM/NoPadding','AndroidKeyStore','TLS','TLSv1.2','TLSv1.3',
+            'http','https','http://','https://','GET','POST','PUT','DELETE',
+            'localhost','127.0.0.1','about:blank','true','false',''
+        }
+        hosts={r['literal_host'] for r in rows('AUTH-HOSTS.tsv')}
+        literal_ids={}
+        def marker(raw):
+            if raw not in literal_ids:
+                literal_ids[raw]=len(literal_ids)+1
+            return 'REDACTED_LITERAL_%04d'%literal_ids[raw]
+        def redact(src,kotlin):
+            # Lexical redactor for Java/Kotlin. Fail closed on unclosed literals/comments.
+            # Literal IDs are local opaque labels, not hashes of sensitive values.
+            n=len(src)
+            def block(i):
+                j=i+2; depth=1
+                while j<n:
+                    if kotlin and src.startswith('/*',j): depth+=1; j+=2
+                    elif src.startswith('*/',j):
+                        depth-=1; j+=2
+                        if not depth:return j
+                    else:j+=1
+                raise ValueError('unterminated block comment')
+            def line(i):
+                j=src.find('\n',i)
+                return n if j<0 else j
+            def template(i):
+                # Skip Kotlin ${...} expressions, including nested string literals.
+                j=i; depth=1
+                while j<n:
+                    if src.startswith('//',j):j=line(j)
+                    elif src.startswith('/*',j):j=block(j)
+                    elif src[j] in "\"'":j=literal(j)
+                    elif src[j]=='{':depth+=1;j+=1
+                    elif src[j]=='}':
+                        depth-=1;j+=1
+                        if not depth:return j
+                    else:j+=1
+                raise ValueError('unterminated template')
+            def literal(i):
+                quote=src[i]
+                q='"""' if src.startswith('"""',i) else quote
+                j=i+len(q)
+                while j<n:
+                    if src.startswith(q,j):return j+len(q)
+                    if q!='"""' and src[j]=='\\':j+=2;continue
+                    if kotlin and quote=='"' and src.startswith('${',j):
+                        j=template(j+2);continue
+                    if len(q)==1 and src[j]=='\n':
+                        raise ValueError('newline in ordinary literal')
+                    j+=1
+                raise ValueError('unterminated literal')
+            def masked(raw):
+                q='"""' if raw.startswith('"""') else raw[0]
+                inner=raw[len(q):-len(q)]
+                if q=='"' and inner in safe:return raw
+                # Keep only the previously inventoried literal HTTP scheme and host.
+                # Paths, query strings, fragments, userinfo and port are never copied.
+                prefix=''
+                if inner.startswith(('https://','http://')):
+                    try:
+                        u=urllib.parse.urlsplit(inner)
+                        if u.hostname in hosts:
+                            prefix=u.scheme+'://'+u.hostname+'/'
+                    except ValueError:pass
+                return q+prefix+marker(raw)+'\n'*raw.count('\n')+q
+            chunks=[];i=0
+            while i<n:
+                if src.startswith('//',i):
+                    j=line(i);chunks.append('// [comment omitted]');i=j
+                elif src.startswith('/*',i):
+                    j=block(i);chunks.append('/* [comment omitted]'+ '\n'*src[i:j].count('\n')+'*/');i=j
+                elif src[i] in "\"'":
+                    j=literal(i);chunks.append(masked(src[i:j]));i=j
+                else:
+                    chunks.append(src[i]);i+=1
+            result=''.join(chunks)
+            assert result.count('\n')==src.count('\n'), 'Line number preservation failed'
+            return result
+
+        # Emit only security-relevant manifest attributes, rather than arbitrary XML values.
+        android='{http://schemas.android.com/apk/res/android}'
+        def manifest_summary(raw):
+            tree=ET.fromstring(raw)
+            attrs=('allowBackup','fullBackupContent','dataExtractionRules','usesCleartextTraffic',
+                   'networkSecurityConfig','debuggable','exported','permission','readPermission','writePermission')
+            result=[]
+            for e in tree.iter():
+                tag=e.tag.rsplit('}',1)[-1]
+                if tag not in {'application','activity','activity-alias','receiver','service','provider','uses-permission'}:continue
+                values={}
+                name=e.get(android+'name','')
+                if name and re.fullmatch(r'[A-Za-z0-9_.$]+',name):values['name']=name
+                for k in attrs:
+                    v=e.get(android+k)
+                    if v is not None:
+                        values[k]=v if v in {'true','false'} or re.fullmatch(r'@[A-Za-z0-9_/]+|[A-Za-z0-9_.$]+',v) else '[value omitted]'
+                if values:result.append({'tag':tag,**values})
+            return json.dumps(result,indent=2)+'\n'
+
+        def self_test():
+            x='val a = "synthetic-secret" // synthetic-comment\nval b = "https://www.youtube.com/private?secret=synthetic-url"\nval c = "prefix ${foo("synthetic-nested")}"\nval d = """synthetic-multiline\nsecret-end"""\n'
+            result=redact(x,True)
+            assert 'synthetic-' not in result and 'secret-end' not in result
+            assert result.count('\n')==x.count('\n')
+            assert 'https://www.youtube.com/' in result
+            assert redact('String x = "Authorization";',False)=='String x = "Authorization";'
+            try:redact('String x = "synthetic-unclosed',False)
+            except ValueError:pass
+            else:raise AssertionError('redactor accepted malformed literal')
+            literal_ids.clear()
+        self_test()
+        evidence=[]
+        skipped=[]
+        raw_bytes=0
+        for name in sorted(paths):
+            f=checked(name)
+            raw=f.read_bytes()
+            digest=sha(raw)
+            reason='Round27-priority' if name in indexed else ('Round27-location' if any(r['file']==name for r in loc_rows) else 'support')
+            if f.suffix in {'.java','.kt'}:
+                try:
+                    data=redact(raw.decode('utf-8'),f.suffix=='.kt')
+                except (ValueError,UnicodeError,RecursionError,AssertionError):
+                    # Never fall back to exporting raw code.
+                    skipped.append((name,'lexical redaction could not safely finish'))
+                    evidence.append((name,digest,reason,'OMITTED',''))
+                    continue
+                dest=out/'SOURCE'/Path(name+'.redacted.txt')
+            elif f.name=='AndroidManifest.xml':
+                try:data=manifest_summary(raw)
+                except ET.ParseError:
+                    skipped.append((name,'manifest parsing failed'))
+                    evidence.append((name,digest,reason,'OMITTED',''))
+                    continue
+                dest=out/'MANIFEST'/Path(name+'.attributes.json')
+            else:
+                skipped.append((name,'non-code resource; indexed but not exported'))
+                evidence.append((name,digest,reason,'OMITTED',''))
+                continue
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            dest.write_text(data,encoding='utf-8')
+            raw_bytes+=dest.stat().st_size
+            evidence.append((name,digest,reason,'EXPORTED',sha(dest.read_bytes())))
+        assert raw_bytes<=12_000_000, 'Evidence size exceeded bound'
+        with (out/'SOURCE-EVIDENCE.tsv').open('w',encoding='utf-8',newline='') as f:
+            writer=csv.writer(f,delimiter='\t',lineterminator='\n')
+            writer.writerow(['path','original_sha256','selection','status','export_sha256'])
+            writer.writerows(evidence)
+        with (out/'OMITTED.tsv').open('w',encoding='utf-8',newline='') as f:
+            writer=csv.writer(f,delimiter='\t',lineterminator='\n')
+            writer.writerow(['path','reason']);writer.writerows(skipped)
+        counts=Counter(r[3] for r in evidence)
+        report=[
+            'SMARTTUBE AEGIS ROUND 28 AUTHENTICATION SOURCE EVIDENCE',
+            'PASS: all three Round 27 indexes byte-identical to uploaded evidence.',
+            'PASS: all 73 priority source file hashes verified.',
+            'PASS: synthetic redaction checks.',
+            f'Indexed match rows: {len(loc_rows)}',
+            f'Source evidence paths: {len(paths)}',
+            f'Exported source/manifest files: {counts["EXPORTED"]}',
+            f'Omitted files: {counts["OMITTED"]}',
+            f'Redacted evidence bytes: {raw_bytes}',
+            '',
+            'Scope: source review only. No APK built, no Google login, no account or device data, no signing secrets requested.',
+            'The Java/Kotlin exports preserve line counts, replace comments and most quoted text, and retain a fixed allowlist of protocol words.',
+            'Literal IDs are opaque within this run. Known literal URL hosts may be retained; paths and queries are omitted.',
+            'Manifest exports contain selected security attributes only; original source hashes are recorded.',
+            'Redaction is a precaution, not a general secret scanner. Treat the artifact as private.',
+            'No raw source fallback. Omitted or redacted code can limit findings; this is not a security verdict or APK equivalence proof.',
+            'NEXT: manual token-flow and bridge review, then narrowly scoped fixes and synthetic tests as warranted.',
+            'END ROUND 28 REPORT'
+        ]
+        (out/'RESULT.txt').write_text('\n'.join(report)+'\n',encoding='utf-8')
+        print('\n'.join(report))
+        PY
+    - name: Apply verified first authentication hardening and run isolated tests
+      run: |
+        python3 - <<'PY'
+        from pathlib import Path
+        import csv, hashlib, re, subprocess, tempfile, json, urllib.parse
+        root=Path.cwd()
+        evidence=root/'round28-review'
+        out=root/'round29-review';out.mkdir()
+        def sha(b):return hashlib.sha256(b).hexdigest()
+        def load(n):return list(csv.DictReader((evidence/n).open(encoding='utf-8'),delimiter='\t'))
+        # Independently pinned by the Round 28 artifact received for review.
+        assert sha((evidence/'SOURCE-EVIDENCE.tsv').read_bytes()) == '73bcd3b251cdd2c44e2e9da700beded6d2358eb3f59d328fa074fca8eb331f49', 'Round 28 evidence differs'
+        rows=load('SOURCE-EVIDENCE.tsv')
+        assert len(rows)==116
+        for r in rows:
+            assert sha(Path(r['path']).read_bytes())==r['original_sha256'], 'Original source hash changed: '+r['path']
+        print('PASS: all 116 Round 28 source evidence hashes verified')
+        files={r['path']:r['original_sha256'] for r in rows}
+        def unique(suffix):
+            paths=[p for p in files if p.endswith('/'+suffix)]
+            assert len(paths)==1, 'Unexpected target count: '+suffix
+            return paths[0]
+        def read(p):
+            return Path(p).read_text(encoding='utf-8')
+        def replace_one(s,old,new,label):
+            assert s.count(old)==1, 'Unexpected anchor: '+label
+            return s.replace(old,new,1)
+        def sub_one(s,pattern,new,label):
+            s,n=re.subn(pattern,lambda m:new(m) if callable(new) else new,s,count=1,flags=re.M)
+            assert n==1, 'Missing anchor: '+label
+            return s
+        changes={}
+        def put(p,s,description):
+            assert p in files and p not in changes
+            assert sha(Path(p).read_bytes())==files[p]
+            # Preserve CRLF convention in original files.
+            old=Path(p).read_bytes()
+            if b'\r\n' in old:
+                s=s.replace('\n','\r\n')
+            data=s.encode('utf-8')
+            assert data!=old
+            changes[p]=(data,description)
+        # 1. Replace risky error-message construction in all three device-code flows.
+        services=[unique('oauth2/OAuth2Service.java'),unique('auth/V1/AuthService.java'),unique('auth/V2/AuthService.java')]
+        for p in services:
+            s=read(p)
+            s=sub_one(s,r'(?s)String msg = String\.format\(.*?\n\s*deviceCode,.*?\n\s*tokenResult[^;]*?\);',
+                'String msg = "Sign-in could not be completed. Please try again.";',p+': terminal error')
+            # Scope safe error handling to UserCode/AccessToken methods, not account listing or playback.
+            s,n=re.subn(r'(Call<(?:UserCode|AccessToken)> wrapper = [\s\S]*?;\s*)return RetrofitHelper\.(getWithErrors|get)\(wrapper\);',
+              lambda m:m[1]+'return RetrofitHelper.getForAuthentication(wrapper, '+('true' if m[2]=='getWithErrors' else 'false')+');',s)
+            assert n==(3 if p.endswith('/OAuth2Service.java') else 4), 'Unexpected auth call count: '+p
+            put(p,s,'Credential-safe device-code failure and scoped auth transport errors')
+        # 2. Authentication-only response path. General Retrofit error behavior untouched.
+        p=unique('RetrofitHelper.java')
+        s=read(p)
+        method='''    public static <T> T getForAuthentication(Call<T> wrapper, boolean withErrors) {
+                final Response<T> response;
+                try {
+                    response = wrapper.execute();
+                } catch (ConnectException e) {
+                    return null;
+                } catch (IOException | RuntimeException e) {
+                    throw new IllegalStateException("Authentication request failed.");
+                }
+                if (response == null) return null;
+                if (response.isSuccessful()) return response.body();
+                ResponseBody errorBody = response.errorBody();
+                if (errorBody != null) errorBody.close();
+                int code = response.code();
+                if (withErrors && (code == 400 || code == 401 || code == 403 || code == 428)) {
+                    throw new IllegalStateException("Authentication request rejected (HTTP " + code + ").");
+                }
+                return null;
+            }
+
+        '''
+        s=replace_one(s,'    public static <T> Headers getHeaders(Call<T> wrapper) {',method+'    public static <T> Headers getHeaders(Call<T> wrapper) {',p)
+        put(p,s,'Authentication response handler does not expose exception text or server error body')
+        # 3. Ensure sign-in UI cannot display/log arbitrary exception text.
+        for basename in ('GoogleSignInPresenter.java','YTSignInPresenter.java'):
+            p=unique(basename);s=read(p)
+            s=sub_one(s,r'Log\.e\(TAG,\s*"(?:\\.|[^"\\])*",\s*error\.getMessage\(\)\);',
+                      'Log.e(TAG, "Sign-in failed.");',p+': log')
+            s=replace_one(s,'getView().showCode(error.getMessage(), "");','getView().showCode("Sign-in failed. Please try again.", "");',p+': UI')
+            put(p,s,'Generic sign-in error; no arbitrary exception text in UI/log')
+        # 4. Stop loading QR image over the network in the sign-in screen.
+        # Keep manual code/URL and existing external browser action; other QR features unchanged.
+        p=unique('SignInFragment.java')
+        s=read(p)
+        s=sub_one(s,r'(?s)Glide\.with\(getContext\(\)\)\s*\.load\(Utils\.toQrCodeLink\(mFullSignInUrl\)\).*?\.into\(getGuidanceStylist\(\)\.getIconView\(\)\);',
+                  'getGuidanceStylist().getIconView().setImageDrawable(null);',p+': QR')
+        s=replace_one(s,'ContextCompat.getDrawable(getContext(), R.drawable.activate_account_qrcode)','null',p+': default icon')
+        s=sub_one(s,r'(?s)    private final RequestListener<Drawable> mErrorListener = new RequestListener<Drawable>\(\) \{.*?\n    \};\s*(?=\})','',p+': QR listener')
+        for name in ('android.graphics.drawable.Drawable','com.bumptech.glide.Glide','com.bumptech.glide.load.DataSource','com.bumptech.glide.load.engine.GlideException','com.bumptech.glide.request.RequestListener','com.bumptech.glide.request.target.Target','com.liskovsoft.sharedutils.mylogger.Log','com.liskovsoft.smartyoutubetv2.tv.util.ViewUtil'):
+            s=replace_one(s,'import '+name+';\n','',p+': import')
+        # Do not permit an empty URL to launch an external browser after an error.
+        s=replace_one(s,'if (mFullSignInUrl != null) {','if (!TextUtils.isEmpty(mFullSignInUrl)) {',p+': empty URL')
+        assert 'Glide.' not in s and 'toQrCodeLink(' not in s and 'getTitleView().setText(userCode)' in s
+        put(p,s,'Manual activation preserved; dynamic sign-in QR request and QR error listener removed')
+        # 5. Immediately clear shared header cache on invalidation, not only at next refresh.
+        # Synchronize existing service methods; no claim about already-issued/in-flight requests.
+        for basename in ('YouTubeSignInService.java','OAuth2AccountManagerBase.java'):
+            p=unique(basename);s=read(p)
+            s=replace_one(s,'public void invalidateCache() {\n        mCachedAuthorizationHeader = null;',
+                          'public synchronized void invalidateCache() {\n        mCachedAuthorizationHeader = null;\n        RetrofitOkHttpHelper.getAuthHeaders().clear();',p)
+            if basename=='OAuth2AccountManagerBase.java':
+                s=replace_one(s,'protected void updateAuthHeadersIfNeeded()','protected synchronized void updateAuthHeadersIfNeeded()',p)
+                s=replace_one(s,'public void setAuthorizationHeader(String authorizationHeader)','public synchronized void setAuthorizationHeader(String authorizationHeader)',p)
+                s=replace_one(s,'RetrofitOkHttpHelper.getAuthHeaders().clear();\n    }','RetrofitOkHttpHelper.getAuthHeaders().clear();\n        mCacheUpdateTime = 0;\n    }',p)
+            put(p,s,'Immediate shared header invalidation; synchronize local service update/invalidation')
+        # Harden shared mutable map against concurrent iteration; use one snapshot per request.
+        p=unique('RetrofitOkHttpHelper.kt')
+        s=read(p)
+        s=replace_one(s,'val authHeaders = mutableMapOf<String, String>()','val authHeaders: MutableMap<String, String> = java.util.concurrent.ConcurrentHashMap()',p)
+        s=replace_one(s,'if (authHeaders.isEmpty() || doSkipAuth) {','val requestAuthHeaders = HashMap(authHeaders)\n                if (requestAuthHeaders.isEmpty() || doSkipAuth) {',p)
+        s=replace_one(s,'applyHeaders(authHeaders, headers, requestBuilder)','applyHeaders(requestAuthHeaders, headers, requestBuilder)',p)
+        put(p,s,'Concurrent map and per-request copy; atomic account isolation remains follow-up')
+        # Record only origin and scope classes, not URLs, keys, queries or token values.
+        def literal_from(name,var):
+            s=read(unique(name))
+            m=re.search(r'\b'+var+r'\s*=\s*("(?:\\.|[^"\\])*")\s*;',s)
+            assert m,'Missing literal: '+var
+            try:return json.loads(m[1])
+            except Exception:return None
+        def safe_origin(s):
+            if not s:return 'unparsed'
+            try:
+                u=urllib.parse.urlsplit(s)
+                if u.scheme not in ('https','http') or not u.hostname or not re.fullmatch(r'[A-Za-z0-9.-]+',u.hostname):return 'non-HTTP or unparsed'
+                return u.scheme+'://'+u.hostname
+            except ValueError:return 'unparsed'
+        qr_origin=safe_origin(literal_from('Utils.java','QR_CODE_URL_TEMPLATE'))
+        scopes=[]
+        for name,var in [('auth/V1/AuthApiHelper.java','APP_SCOPE'),('auth/V2/AuthApiHelper.java','APP_SCOPE'),('OAuth2ApiHelper.java','DRIVE_SCOPE')]:
+            value=literal_from(name,var)
+            known={'youtube','youtube.readonly','youtube.force-ssl','youtubepartner','drive','drive.file','drive.appdata','drive.readonly','userinfo.email','userinfo.profile','openid','email','profile'}
+            parts=value.split() if value else []
+            types=[]
+            for part in parts:
+                label=part.removeprefix('https://www.googleapis.com/auth/')
+                types.append(label if label in known else 'unclassified')
+            scopes.append(name+' '+var+': '+(', '.join(types) if types else 'unclassified'))
+        # Only after all anchors verified, write deterministic patch files.
+        for p,(data,description) in changes.items():
+            Path(p).write_bytes(data)
+        with (out/'PATCHED-SOURCE.tsv').open('w',encoding='utf-8',newline='') as f:
+            writer=csv.writer(f,delimiter='\t',lineterminator='\n')
+            writer.writerow(['path','before_sha256','after_sha256','change'])
+            for p,(data,desc) in sorted(changes.items()):writer.writerow([p,files[p],sha(data),desc])
+        # Compile exact newly added helper as an isolated Java class with fake Retrofit
+        # interfaces. This is not Android, real Retrofit, or a full application build.
+        from textwrap import dedent
+        actual=read(unique('RetrofitHelper.java'))
+        start=actual.index('    public static <T> T getForAuthentication(')
+        end=actual.index('    public static <T> Headers getHeaders(',start)
+        extracted=actual[start:end]
+        assert extracted==method
+        harness='''import java.io.*;
+        import java.net.*;
+        public class AuthProbe {
+            interface Call<T> { Response<T> execute() throws IOException; }
+            static class ResponseBody {
+                boolean closed;
+                public void close() { closed = true; }
+            }
+            static class Response<T> {
+                final int code;
+                final T value;
+                final ResponseBody error = new ResponseBody();
+                Response(int c,T v){code=c;value=v;}
+                boolean isSuccessful(){return code>=200&&code<300;}
+                T body(){return value;}
+                ResponseBody errorBody(){return error;}
+                int code(){return code;}
+            }
+        ''' + extracted + '''
+            static void check(boolean ok){if(!ok)throw new AssertionError();}
+            static void fails(Call<String> c, boolean strict, String expected) {
+                try { getForAuthentication(c,strict); throw new AssertionError(); }
+                catch(IllegalStateException e) {
+                    check(expected.equals(e.getMessage()));
+                    check(e.getCause()==null);
+                }
+            }
+            public static void main(String[] args) {
+                check("synthetic-success".equals(getForAuthentication(()->new Response<>(200,"synthetic-success"),true)));
+                for(int code:new int[]{400,401,403,428}) {
+                    Response<String> r=new Response<>(code,"synthetic-secret");
+                    fails(()->r,true,"Authentication request rejected (HTTP "+code+").");
+                    check(r.error.closed);
+                }
+                Response<String> r=new Response<>(400,null);
+                check(getForAuthentication(()->r,false)==null && r.error.closed);
+                check(getForAuthentication(()->{throw new ConnectException("synthetic-secret");},true)==null);
+                fails(()->{throw new IOException("synthetic-secret");},true,"Authentication request failed.");
+                fails(()->{throw new IllegalArgumentException("synthetic-secret");},true,"Authentication request failed.");
+                System.out.println("PASS: isolated exact-method authentication error tests.");
+            }
+        }
+        '''
+        with tempfile.TemporaryDirectory() as tmp:
+            f=Path(tmp)/'AuthProbe.java';f.write_text(harness)
+            subprocess.run(['java',str(f)],check=True)
+        # Test the two exact extracted invalidation methods with fake shared header map.
+        for name in ('YouTubeSignInService.java','OAuth2AccountManagerBase.java'):
+            content=read(unique(name))
+            m=re.search(r'public synchronized void invalidateCache\(\) \{\n[^}]+\}',content)
+            assert m
+            src='''import java.util.*;
+        public class HeaderProbe {
+            static class RetrofitOkHttpHelper {
+                static Map<String,String> headers=new HashMap<>();
+                static Map<String,String> getAuthHeaders(){return headers;}
+            }
+            String mCachedAuthorizationHeader="synthetic-token";
+            long mCacheUpdateTime=1234;
+        ''' + m[0] + '''
+            public static void main(String[] args) {
+                HeaderProbe p=new HeaderProbe();
+                RetrofitOkHttpHelper.headers.put("Authorization","synthetic-token");
+                RetrofitOkHttpHelper.headers.put("test-page","synthetic-page");
+                p.invalidateCache();
+                if(p.mCachedAuthorizationHeader!=null || p.mCacheUpdateTime!=0 || !RetrofitOkHttpHelper.headers.isEmpty())throw new AssertionError();
+            }
+        }
+        '''
+            with tempfile.TemporaryDirectory() as tmp:
+                f=Path(tmp)/'HeaderProbe.java';f.write_text(src)
+                subprocess.run(['java',str(f)],check=True)
+        report=[
+            'SMARTTUBE AEGIS ROUND 29 TARGETED AUTHENTICATION HARDENING',
+            'PASS: exact 116 Round 28 source evidence hashes verified.',
+            f'PASS: {len(changes)} files patched using verified preimages and exact anchors.',
+            'PASS: isolated exact-method authentication failure tests; synthetic values only.',
+            'PASS: isolated exact-method cache invalidation tests for both account services.',
+            'PASS: dynamic QR image request removed from sign-in screen; manual code/URL retained.',
+            'Original sign-in QR image URL origin only: '+qr_origin,
+            'Scope literal classification (names only, not actual consent or grants):',*scopes,
+            '',
+            'Source-only experiment: no APK built, signed, distributed, installed, or authenticated.',
+            'Tests use extracted methods and fake interfaces, not real Retrofit, Android or concurrent requests.',
+            'Generic sign-in failure text and removal of dynamic sign-in QR image are intentional UX changes.',
+            'Remaining: complete logout/revocation and persistence clearing, multi-account scope isolation, in-flight requests, actual token expiration and polling, bridge/origin review, hostname/redirect tests, release build and TV verification.',
+            'Do not sign in on existing RC2 based on these tests.',
+            'END ROUND 29 REPORT'
+        ]
+        (out/'RESULT.txt').write_text('\n'.join(report)+'\n',encoding='utf-8')
+        print('\n'.join(report))
+        PY
+        cat round29-review/RESULT.txt >> "$GITHUB_STEP_SUMMARY"
+    - name: Upload authentication patch review
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      with:
+        name: Round29-Authentication-Hardening
+        path: source/round29-review/
+        if-no-files-found: error
+        retention-days: 14
